@@ -12,6 +12,8 @@ fi
 if [ "$1" == "list-panes" ]; then
   echo "0.0 | %0 (/mock/workspace)"
   echo "0.1 | %1 (/mock/home)"
+  echo "0.2 | %10 (/mock/other1)"
+  echo "0.3 | %11 (/mock/other2)"
   exit 0
 fi
 
