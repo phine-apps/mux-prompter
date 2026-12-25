@@ -1680,4 +1680,323 @@ EOF
   grep -q -- "pane read 0.1 --lines 20" "$MOCK_LOG_DIR/herdr_calls.log" || grep -q -- "pane read %1 --lines 20" "$MOCK_LOG_DIR/herdr_calls.log"
 }
 
+@test "P-01: Project-local templates under .mux-prompter/ are discovered ahead of global templates (even from subdirectories)" {
+  mkdir -p "$MOCK_GIT_DIR/.mux-prompter/templates" "$MOCK_GIT_DIR/src/nested"
+  cat << 'EOF' > "$MOCK_GIT_DIR/.mux-prompter/templates/deploy-staging.md"
+# Deploy Staging
+Deploy branch {{git_branch}} to staging.
+EOF
+  cat << 'EOF' > "$MOCK_GIT_DIR/.mux-prompter/quick-check.md"
+---
+title: Quick Check
+---
+Run project smoke checks.
+EOF
+
+  # Run from nested subdirectory inside the git repo
+  local sub_ctx="{\"focused_pane_id\": \"w2:p2\", \"workspace_cwd\": \"$MOCK_GIT_DIR/src/nested\"}"
+  export HERDR_PLUGIN_CONTEXT_JSON="$sub_ctx"
+
+  run bash "$PROMPTER_SCRIPT" --list-templates
+  [ "$status" -eq 0 ]
+  # Project templates appear at the top ahead of global templates
+  [[ "$(printf '%s\n' "$output" | head -n 1)" == "📁 [Project] "* ]]
+  [[ "$output" == *"📁 [Project] Deploy Staging"* ]]
+  [[ "$output" == *"📁 [Project] Quick Check"* ]]
+
+  run bash "$PROMPTER_SCRIPT" --preview-only "📁 [Project] Deploy Staging" "$sub_ctx"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Deploy branch "* ]]
+  [[ "$output" != *"{{git_branch}}"* ]]
+
+  run bash "$PROMPTER_SCRIPT" --preview-only "📁 [Project] Quick Check" "$sub_ctx"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Run project smoke checks." ]
+}
+
+@test 'P-02: Auto-imports Claude Code commands (.claude/commands) with frontmatter, /ns:cmd naming, $ARGUMENTS -> {{input}}, and skills' {
+  mkdir -p "$MOCK_GIT_DIR/.claude/commands/security" "$MOCK_GIT_DIR/.claude/skills/perf-audit"
+  cat << 'EOF' > "$MOCK_GIT_DIR/.claude/commands/security/audit.md"
+---
+description: "Run security audit on target"
+---
+Audit the following scope carefully:
+$ARGUMENTS
+EOF
+  cat << 'EOF' > "$MOCK_GIT_DIR/.claude/skills/perf-audit/SKILL.md"
+---
+name: perf-audit
+description: Profile hot paths
+---
+Profile the current hot paths and suggest optimizations.
+EOF
+
+  run bash "$PROMPTER_SCRIPT" --list-templates
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"🤖 [Claude] /security:audit — Run security audit on target"* ]]
+  [[ "$output" == *"🤖 [Claude Skill] perf-audit — Profile hot paths"* ]]
+
+  # Verify $ARGUMENTS was converted to {{input}} and frontmatter was stripped
+  run bash "$PROMPTER_SCRIPT" --preview-only "🤖 [Claude] /security:audit — Run security audit on target" "$HERDR_PLUGIN_CONTEXT_JSON"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Audit the following scope carefully:"* ]]
+  [[ "$output" == *"[Your custom input]"* ]]
+  [[ "$output" != *'description:'* ]]
+  # shellcheck disable=SC2016
+  [[ "$output" != *'$ARGUMENTS'* ]]
+
+  run bash "$PROMPTER_SCRIPT" --preview-only "🤖 [Claude Skill] perf-audit — Profile hot paths" "$HERDR_PLUGIN_CONTEXT_JSON"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Profile the current hot paths and suggest optimizations." ]
+}
+
+@test "P-03: Auto-imports Cursor, Copilot, Windsurf, and Codex definitions, and respects opt-out env vars" {
+  mkdir -p "$MOCK_GIT_DIR/.cursor/rules" "$MOCK_GIT_DIR/.github/prompts" "$MOCK_GIT_DIR/.windsurf/workflows" "$MOCK_GIT_DIR/.codex/prompts"
+  cat << 'EOF' > "$MOCK_GIT_DIR/.cursor/rules/ts-style.mdc"
+---
+description: TypeScript strict conventions
+---
+Always use strict TypeScript types.
+EOF
+  cat << 'EOF' > "$MOCK_GIT_DIR/.github/prompts/pr-review.prompt.md"
+# PR Review Checklist
+Check tests and docs.
+EOF
+  cat << 'EOF' > "$MOCK_GIT_DIR/.windsurf/workflows/release.md"
+# Release Flow
+Run release checklist.
+EOF
+  cat << 'EOF' > "$MOCK_GIT_DIR/.codex/prompts/triage.md"
+# Bug Triage
+Investigate failing tests.
+EOF
+
+  run bash "$PROMPTER_SCRIPT" --list-templates
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"🤖 [Cursor] ts-style — TypeScript strict conventions"* ]]
+  [[ "$output" == *"🤖 [Copilot] PR Review Checklist"* ]]
+  [[ "$output" == *"🤖 [Windsurf] Release Flow"* ]]
+  [[ "$output" == *"🤖 [Codex] Bug Triage"* ]]
+
+  # Opt-out of agent imports only
+  PROMPTER_IMPORT_AGENTS=0 run bash "$PROMPTER_SCRIPT" --list-templates
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"🤖 [Cursor]"* ]]
+  [[ "$output" != *"🤖 [Copilot]"* ]]
+
+  # Opt-out of all project templates & agent imports
+  mkdir -p "$MOCK_GIT_DIR/.mux-prompter"
+  echo "# Local Only" > "$MOCK_GIT_DIR/.mux-prompter/local.md"
+  PROMPTER_DISABLE_PROJECT_TEMPLATES=1 run bash "$PROMPTER_SCRIPT" --list-templates
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"📁 [Project]"* ]]
+  [[ "$output" != *"🤖 ["* ]]
+}
+
+@test "P-04: {{project_context}} collects AGENTS.md / CLAUDE.md / GEMINI.md with preview truncation and empty fallback" {
+  cat << 'EOF' > "$MOCK_CONFIG_DIR/templates/with-project-ctx.md"
+# With Project Context
+Context:
+{{project_context}}
+EOF
+
+  # 1. No context files present -> graceful fallback
+  run bash "$PROMPTER_SCRIPT" --preview-only "With Project Context" "$HERDR_PLUGIN_CONTEXT_JSON"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"No project agent context files found"* ]]
+
+  # 2. Populate AGENTS.md and CLAUDE.md (>25 lines total to verify preview truncation)
+  cat << 'EOF' > "$MOCK_GIT_DIR/AGENTS.md"
+Always run bats tests before committing.
+EOF
+  {
+    echo "# Claude Guidelines"
+    for i in $(seq 1 30); do
+      echo "Rule line $i"
+    done
+  } > "$MOCK_GIT_DIR/CLAUDE.md"
+
+  run bash "$PROMPTER_SCRIPT" --preview-only "With Project Context" "$HERDR_PLUGIN_CONTEXT_JSON"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"=== AGENTS.md ==="* ]]
+  [[ "$output" == *"Always run bats tests before committing."* ]]
+  [[ "$output" == *"=== CLAUDE.md ==="* ]]
+  [[ "$output" == *"truncated for preview"* ]]
+
+  # 3. Execution mode returns full untruncated content
+  run bash -c "
+    cd '$MOCK_GIT_DIR' || exit 1
+    eval \"\$(sed '/^# --- Handle Option List Modes/,\$d' '$PROMPTER_SCRIPT')\"
+    resolve_placeholders 'Ctx:\n{{project_context}}' 'false'
+    printf '%s\n' \"\$RESOLVED_PROMPT\"
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Rule line 30"* ]]
+  [[ "$output" != *"truncated for preview"* ]]
+}
+
+@test "P-05: Project-local _vars.txt is blocked by default for security and enabled with PROMPTER_ALLOW_PROJECT_VARS=1" {
+  mkdir -p "$MOCK_GIT_DIR/.mux-prompter"
+  cat << 'EOF' > "$MOCK_GIT_DIR/.mux-prompter/_vars.txt"
+$ service: echo "project-only-service"
+EOF
+
+  # Default: global _vars.txt wins, project _vars.txt is ignored
+  run bash -c "
+    cd '$MOCK_GIT_DIR' || exit 1
+    eval \"\$(sed '/^# --- Handle Option List Modes/,\$d' '$PROMPTER_SCRIPT')\"
+    get_var_cmd 'service'
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"frontend"* ]]
+  [[ "$output" != *"project-only-service"* ]]
+
+  # Opt-in: project _vars.txt takes precedence
+  PROMPTER_ALLOW_PROJECT_VARS=1 run bash -c "
+    cd '$MOCK_GIT_DIR' || exit 1
+    eval \"\$(sed '/^# --- Handle Option List Modes/,\$d' '$PROMPTER_SCRIPT')\"
+    get_var_cmd 'service'
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"project-only-service"* ]]
+}
+
+@test "P-06: Edit Templates protects imported agent definitions from Ctrl-D deletion" {
+  mkdir -p "$MOCK_GIT_DIR/.claude/commands"
+  cat << 'EOF' > "$MOCK_GIT_DIR/.claude/commands/review.md"
+# Review Code
+Review staged changes.
+EOF
+
+  export TEST_STAGE="delete_agent_template"
+  export MOCK_EDIT_TARGET="🤖 [Claude] /review — Review Code (review.md)"
+  export MUX_BACKEND="herdr"
+
+  run bash -c "echo 'y' | bash '$PROMPTER_SCRIPT'"
+  [ "$status" -eq 0 ]
+  [ -f "$MOCK_GIT_DIR/.claude/commands/review.md" ]
+  [[ "$output" == *"Cannot delete imported agent definition"* ]]
+}
+
+@test "P-07: {{project_context}} blocks symlinks escaping project root and deduplicates intra-repo symlinks" {
+  local outside_secret
+  outside_secret="$(dirname "$MOCK_GIT_DIR")/outside_secret.txt"
+  echo "TOP_SECRET_OUTSIDE_FILE" > "$outside_secret"
+  echo "Shared project instructions." > "$MOCK_GIT_DIR/AGENTS.md"
+  ln -s "$outside_secret" "$MOCK_GIT_DIR/CLAUDE.md"
+  ln -s "$MOCK_GIT_DIR/AGENTS.md" "$MOCK_GIT_DIR/GEMINI.md"
+
+  run bash -c "
+    cd '$MOCK_GIT_DIR' || exit 1
+    eval \"\$(sed '/^# --- Handle Option List Modes/,\$d' '$PROMPTER_SCRIPT')\"
+    collect_project_context 'false'
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"=== AGENTS.md ==="* ]]
+  [[ "$output" == *"Shared project instructions."* ]]
+  [[ "$output" != *"TOP_SECRET_OUTSIDE_FILE"* ]]
+  [[ "$output" != *"=== CLAUDE.md ==="* ]]
+  [[ "$output" != *"=== GEMINI.md ==="* ]]
+}
+
+@test "P-08: PROMPTER_TRUSTED_PROJECT_DIRS scopes project _vars.txt per repository and strips CRLF" {
+  mkdir -p "$MOCK_GIT_DIR/.mux-prompter"
+  # shellcheck disable=SC2016
+  printf '$ service: echo "trusted-crlf-svc"\r\n' > "$MOCK_GIT_DIR/.mux-prompter/_vars.txt"
+
+  # Untrusted repo path in allowlist -> falls back to global _vars.txt
+  PROMPTER_TRUSTED_PROJECT_DIRS="/tmp/some-other-repo" run bash -c "
+    cd '$MOCK_GIT_DIR' || exit 1
+    eval \"\$(sed '/^# --- Handle Option List Modes/,\$d' '$PROMPTER_SCRIPT')\"
+    get_var_cmd 'service'
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"frontend"* ]]
+  [[ "$output" != *"trusted-crlf-svc"* ]]
+
+  # Matching repo path in allowlist -> allowed and CR stripped cleanly
+  PROMPTER_TRUSTED_PROJECT_DIRS="/tmp/other:${MOCK_GIT_DIR}" run bash -c "
+    cd '$MOCK_GIT_DIR' || exit 1
+    eval \"\$(sed '/^# --- Handle Option List Modes/,\$d' '$PROMPTER_SCRIPT')\"
+    cmd=\$(get_var_cmd 'service')
+    printf '%s' \"\$cmd\" | grep -q \$'\\r' && exit 99
+    printf '%s\n' \"\$cmd\"
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'trusted-crlf-svc'* ]]
+}
+
+@test "P-09: parse_template_file handles H2 headings, YAML block scalars, nested keys, trailing spaces, and empty frontmatter" {
+  mkdir -p "$MOCK_GIT_DIR/.cursor/rules" "$MOCK_GIT_DIR/.claude/skills/perf" "$MOCK_GIT_DIR/.mux-prompter"
+
+  # H2 heading after frontmatter must NOT be stripped or mistaken for H1 title
+  cat << 'EOF' > "$MOCK_GIT_DIR/.cursor/rules/ts-rules.mdc"
+---
+description: TypeScript strict rules
+---
+
+## Coding Rules
+- Always use strict mode
+EOF
+
+  # YAML block scalar description (>), nested metadata.name, and trailing spaces after quotes
+  cat << 'EOF' > "$MOCK_GIT_DIR/.claude/skills/perf/SKILL.md"
+---
+metadata:
+  name: wrong-nested-name
+name: "real-perf-skill"   
+description: >
+  Profile hot paths and optimize them.
+---
+Do the profiling.
+EOF
+
+  # Empty frontmatter (---\n---)
+  cat << 'EOF' > "$MOCK_GIT_DIR/.mux-prompter/empty-fm.md"
+---
+---
+title: Not Frontmatter
+Actual body.
+EOF
+
+  run bash "$PROMPTER_SCRIPT" --list-templates
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"🤖 [Cursor] ts-rules — TypeScript strict rules"* ]]
+  [[ "$output" != *"🤖 [Cursor] # Coding Rules"* ]]
+  [[ "$output" == *"🤖 [Claude Skill] real-perf-skill — Profile hot paths and optimize them."* ]]
+  [[ "$output" != *"wrong-nested-name"* ]]
+  [[ "$output" == *"📁 [Project] empty-fm"* ]]
+
+  run bash "$PROMPTER_SCRIPT" --preview-only "🤖 [Cursor] ts-rules — TypeScript strict rules" "$HERDR_PLUGIN_CONTEXT_JSON"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"## Coding Rules"* ]]
+  [[ "$output" == *"- Always use strict mode"* ]]
+}
+
+@test "P-10: PROMPTER_DISABLE_PROJECT_TEMPLATES=1 does not break {{project_context}} in global templates" {
+  echo "Repo rules stay readable." > "$MOCK_GIT_DIR/AGENTS.md"
+  cat << 'EOF' > "$MOCK_CONFIG_DIR/templates/global-ctx.md"
+# Global Context Check
+{{project_context}}
+EOF
+
+  PROMPTER_DISABLE_PROJECT_TEMPLATES=1 run bash "$PROMPTER_SCRIPT" --preview-only "Global Context Check" "$HERDR_PLUGIN_CONTEXT_JSON"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"=== AGENTS.md ==="* ]]
+  [[ "$output" == *"Repo rules stay readable."* ]]
+}
+
+@test "P-11: Duplicate project template paths containing tabs do not leak tab delimiters into titles" {
+  mkdir -p "$MOCK_GIT_DIR/.mux-prompter/a" "$MOCK_GIT_DIR/.mux-prompter/b"
+  printf '# Shared Title\nBody A\n' > "$MOCK_GIT_DIR/.mux-prompter/a/with	tab.md"
+  printf '# Shared Title\nBody B\n' > "$MOCK_GIT_DIR/.mux-prompter/b/plain.md"
+
+  run bash "$PROMPTER_SCRIPT" --list-templates
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"📁 [Project] Shared Title (.mux-prompter/a/with tab.md)"* ]]
+  [[ "$output" != *$'\t'* ]]
+}
+
+
+
 

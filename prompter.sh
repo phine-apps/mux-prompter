@@ -672,16 +672,306 @@ EOF
 EOF
 }
 
-# Load templates from markdown files
+# Resolve current project root (git repository root, or current working directory if safe)
+resolve_project_root() {
+  local git_root=""
+  if safe_git rev-parse --is-inside-work-tree &>/dev/null; then
+    git_root=$(safe_git rev-parse --show-toplevel 2>/dev/null)
+    if [ -n "$git_root" ] && [ -d "$git_root" ]; then
+      (cd "$git_root" 2>/dev/null && pwd -P) || echo "$git_root"
+      return 0
+    fi
+  fi
+
+  local cur_dir
+  cur_dir=$(pwd -P 2>/dev/null || echo "$PWD")
+  local home_real=""
+  if [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then
+    home_real=$(cd "$HOME" 2>/dev/null && pwd -P)
+  fi
+  if [ -n "$cur_dir" ] && [ "$cur_dir" != "/" ] && [ "$cur_dir" != "${HOME:-}" ] && [ "$cur_dir" != "$home_real" ]; then
+    echo "$cur_dir"
+    return 0
+  fi
+
+  return 1
+}
+
+# Resolve canonical file path and verify it stays strictly within the given root directory
+resolve_realpath_in_root() {
+  local target="$1"
+  local root="$2"
+  local real_path=""
+
+  if command -v python3 &>/dev/null; then
+    real_path=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$target" 2>/dev/null)
+  else
+    local cur="$target"
+    local hop=0
+    while [ -L "$cur" ] && [ "$hop" -lt 40 ]; do
+      local link_target
+      link_target=$(readlink "$cur" 2>/dev/null) || return 1
+      case "$link_target" in
+        /*) cur="$link_target" ;;
+        *)  cur="$(dirname "$cur")/$link_target" ;;
+      esac
+      hop=$((hop + 1))
+    done
+    [ -L "$cur" ] && return 1
+    local dir_real
+    dir_real=$(cd "$(dirname "$cur")" 2>/dev/null && pwd -P) || return 1
+    real_path="${dir_real}/$(basename "$cur")"
+  fi
+
+  [ -n "$real_path" ] || return 1
+  case "$real_path" in
+    "${root%/}/"*)
+      printf '%s' "$real_path"
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Check whether project-local variable generators are permitted for the given project root
+is_project_vars_allowed() {
+  local project_root="$1"
+  if [ "${PROMPTER_ALLOW_PROJECT_VARS:-0}" = "1" ]; then
+    return 0
+  fi
+  if [ -n "${PROMPTER_TRUSTED_PROJECT_DIRS:-}" ] && [ -n "$project_root" ]; then
+    local old_ifs="$IFS"
+    local entry entry_real
+    IFS=':'
+    for entry in $PROMPTER_TRUSTED_PROJECT_DIRS; do
+      [ -z "$entry" ] && continue
+      if [ -d "$entry" ]; then
+        entry_real=$(cd "$entry" 2>/dev/null && pwd -P) || entry_real="$entry"
+      else
+        entry_real="${entry%/}"
+      fi
+      if [ "${entry_real%/}" = "${project_root%/}" ]; then
+        IFS="$old_ifs"
+        return 0
+      fi
+    done
+    IFS="$old_ifs"
+  fi
+  return 1
+}
+
+# Parse a template or agent markdown file (with optional YAML frontmatter and # Heading)
+# Sets PARSED_TITLE and PARSED_BODY in the caller scope using a single awk pass.
+parse_template_file() {
+  local file="$1"
+  local default_title="$2"
+  local agent_mode="${3:-none}" # none | agent | claude_cmd
+
+  local parsed_out
+  parsed_out=$(DEFAULT_TITLE="$default_title" AGENT_MODE="$agent_mode" awk '
+    function trim(s) {
+      sub(/^[ \t]+/, "", s)
+      sub(/[ \t]+$/, "", s)
+      return s
+    }
+    function unquote(s,    n, c1, c2) {
+      s = trim(s)
+      n = length(s)
+      if (n >= 2) {
+        c1 = substr(s, 1, 1)
+        c2 = substr(s, n, 1)
+        if ((c1 == "\"" && c2 == "\"") || (c1 == "\047" && c2 == "\047")) {
+          s = substr(s, 2, n - 2)
+        }
+      }
+      return s
+    }
+    function extract_fm_val(idx, close_idx,    raw, j, cand) {
+      raw = lines[idx]
+      sub(/^[^:]*:[ \t]*/, "", raw)
+      raw = trim(raw)
+      if (raw ~ /^[>|][+-]?$/) {
+        for (j = idx + 1; j < close_idx; j++) {
+          if (lines[j] ~ /^[ \t]*$/) continue
+          if (lines[j] ~ /^[ \t]+/) {
+            cand = trim(lines[j])
+            if (cand != "") return cand
+          } else {
+            break
+          }
+        }
+        return ""
+      }
+      return unquote(raw)
+    }
+    {
+      line = $0
+      if (NR == 1) sub(/^\357\273\277/, "", line)
+      gsub(/\r/, "", line)
+      lines[NR] = line
+      total = NR
+    }
+    END {
+      default_title = ENVIRON["DEFAULT_TITLE"]
+      agent_mode = ENVIRON["AGENT_MODE"]
+      fm_title = ""; fm_name = ""; fm_desc = ""
+      body_start = 1
+
+      if (total >= 2 && lines[1] ~ /^---[ \t]*$/) {
+        close_line = 0
+        for (i = 2; i <= total; i++) {
+          if (lines[i] ~ /^---[ \t]*$/ || lines[i] ~ /^\.\.\.[ \t]*$/) {
+            close_line = i
+            break
+          }
+        }
+        if (close_line > 0) {
+          for (i = 2; i < close_line; i++) {
+            if (fm_title == "" && lines[i] ~ /^title[ \t]*:/) {
+              fm_title = extract_fm_val(i, close_line)
+            } else if (fm_name == "" && lines[i] ~ /^name[ \t]*:/) {
+              fm_name = extract_fm_val(i, close_line)
+            } else if (fm_desc == "" && lines[i] ~ /^description[ \t]*:/) {
+              fm_desc = extract_fm_val(i, close_line)
+            }
+          }
+          body_start = close_line + 1
+        }
+      }
+
+      while (body_start <= total && lines[body_start] ~ /^[ \t]*$/) {
+        body_start++
+      }
+
+      title = ""
+      if (body_start <= total && lines[body_start] ~ /^#[ \t]+[^ \t]/) {
+        if (agent_mode == "none" || (fm_title == "" && fm_desc == "")) {
+          title = lines[body_start]
+          sub(/^#[ \t]+/, "", title)
+          body_start++
+          while (body_start <= total && lines[body_start] ~ /^[ \t]*$/) {
+            body_start++
+          }
+        }
+      }
+
+      if (title == "") {
+        if (fm_title != "") {
+          title = fm_title
+        } else if (agent_mode != "none") {
+          base_label = (agent_mode == "claude_cmd" || fm_name == "") ? default_title : fm_name
+          if (fm_desc != "") {
+            short_desc = fm_desc
+            if (length(short_desc) > 60) {
+              short_desc = substr(short_desc, 1, 57) "..."
+            }
+            title = base_label " — " short_desc
+          } else {
+            title = base_label
+          }
+        } else if (fm_name != "") {
+          title = fm_name
+        } else {
+          title = default_title
+        }
+      } else if (agent_mode == "claude_cmd" && default_title != "") {
+        title = default_title " — " title
+      }
+
+      gsub(/[\t\r\n]/, " ", title)
+      title = trim(title)
+      print title
+
+      for (i = body_start; i <= total; i++) {
+        bline = lines[i]
+        if (agent_mode == "claude_cmd") {
+          gsub(/\$ARGUMENTS/, "{{input}}", bline)
+        }
+        print bline
+      }
+    }
+  ' "$file")
+
+  PARSED_TITLE="${parsed_out%%$'\n'*}"
+  if [[ "$parsed_out" == *$'\n'* ]]; then
+    PARSED_BODY="${parsed_out#*$'\n'}"
+  else
+    PARSED_BODY=""
+  fi
+}
+
+# Collect project-level AI agent instruction files (AGENTS.md, CLAUDE.md, GEMINI.md, etc.)
+collect_project_context() {
+  local is_preview="$1"
+  local project_root
+  project_root=$(resolve_project_root 2>/dev/null) || {
+    printf '%s' "No project agent context files found"
+    return 0
+  }
+
+  local candidates=(
+    "AGENTS.md"
+    "CLAUDE.md"
+    ".claude/CLAUDE.md"
+    "GEMINI.md"
+    ".cursorrules"
+    ".github/copilot-instructions.md"
+  )
+
+  local out=""
+  local seen_real_paths=$'\n'
+  local rel_path abs_path real_path file_content section
+  for rel_path in "${candidates[@]}"; do
+    abs_path="${project_root}/${rel_path}"
+    if [ -f "$abs_path" ] && [ -r "$abs_path" ] && [ -s "$abs_path" ]; then
+      # Reject symlinks escaping project_root and deduplicate symlinks to the same file
+      real_path=$(resolve_realpath_in_root "$abs_path" "$project_root") || continue
+      if [[ "$seen_real_paths" == *$'\n'"${real_path}"$'\n'* ]]; then
+        continue
+      fi
+      seen_real_paths+="${real_path}"$'\n'
+
+      file_content=$(tr -d '\r' < "$abs_path" 2>/dev/null)
+      [ -z "$file_content" ] && continue
+      section="=== ${rel_path} ==="$'\n'"${file_content}"
+      if [ -n "$out" ]; then
+        out="${out}"$'\n\n'"${section}"
+      else
+        out="${section}"
+      fi
+    fi
+  done
+
+  if [ -z "$out" ]; then
+    printf '%s' "No project agent context files found"
+    return 0
+  fi
+
+  if [ "$is_preview" == "true" ]; then
+    local line_count
+    line_count=$(printf '%s\n' "$out" | wc -l)
+    if [ "$line_count" -gt 25 ]; then
+      printf '%s\n...(truncated for preview)' "$(printf '%s\n' "$out" | head -n 25)"
+      return 0
+    fi
+  fi
+
+  printf '%s' "$out"
+}
+
+# Load templates from project-local dirs, existing agent definitions, and global templates dir
 load_templates() {
   TEMPLATES_TITLES=()
   TEMPLATES_BODIES=()
   TEMPLATES_PATHS=()
+  TEMPLATES_KINDS=()
 
   # Run migration if legacy templates.txt exists
   migrate_legacy_templates
 
-  # Check if templates directory has any .md files
+  # Check if global templates directory has any .md files
   local md_files=()
   if [ -d "$TEMPLATES_DIR" ]; then
     while IFS= read -r -d '' f; do
@@ -699,22 +989,91 @@ load_templates() {
   local raw_titles=()
   local raw_bodies=()
   local raw_paths=()
+  local raw_rel_paths=()
+  local raw_kinds=()
 
+  local project_root=""
+  if [ "${PROMPTER_DISABLE_PROJECT_TEMPLATES:-0}" != "1" ]; then
+    project_root=$(resolve_project_root 2>/dev/null) || project_root=""
+  fi
+
+  # 1. Project-local templates (.mux-prompter/**/*.md)
+  if [ -n "$project_root" ] && [ -d "${project_root}/.mux-prompter" ]; then
+    local proj_files=()
+    while IFS= read -r -d '' f; do
+      proj_files+=("$f")
+    done < <(find "${project_root}/.mux-prompter" -type f -name "*.md" -print0 2>/dev/null | sort -z)
+
+    for file in "${proj_files[@]}"; do
+      [ ! -f "$file" ] && continue
+      parse_template_file "$file" "$(basename "$file" .md)" "none"
+      raw_titles+=("📁 [Project] ${PARSED_TITLE}")
+      raw_bodies+=("$PARSED_BODY")
+      raw_paths+=("$file")
+      raw_rel_paths+=("${file#"${project_root}/"}")
+      raw_kinds+=("project")
+    done
+  fi
+
+  # 2. Auto-imported existing agent definitions (Claude, Cursor, Copilot, Windsurf, Codex)
+  if [ -n "$project_root" ] && [ "${PROMPTER_IMPORT_AGENTS:-1}" != "0" ]; then
+    local agent_specs=(
+      ".claude/commands|🤖 [Claude]|*.md|claude_cmd"
+      ".claude/skills|🤖 [Claude Skill]|SKILL.md|skill"
+      ".cursor/commands|🤖 [Cursor]|*.md|agent"
+      ".cursor/rules|🤖 [Cursor]|*.mdc|agent"
+      ".cursor/rules|🤖 [Cursor]|*.md|agent"
+      ".github/prompts|🤖 [Copilot]|*.prompt.md|agent"
+      ".windsurf/workflows|🤖 [Windsurf]|*.md|agent"
+      ".codex/prompts|🤖 [Codex]|*.md|agent"
+    )
+
+    local spec sub_dir badge glob_pat mode abs_dir af rel_sub def_title parse_mode
+    for spec in "${agent_specs[@]}"; do
+      IFS='|' read -r sub_dir badge glob_pat mode <<< "$spec"
+      abs_dir="${project_root}/${sub_dir}"
+      [ ! -d "$abs_dir" ] && continue
+
+      local agent_files=()
+      while IFS= read -r -d '' af; do
+        agent_files+=("$af")
+      done < <(find "$abs_dir" -type f -name "$glob_pat" -print0 2>/dev/null | sort -z)
+
+      for af in "${agent_files[@]}"; do
+        [ ! -f "$af" ] && continue
+        rel_sub="${af#"${abs_dir}/"}"
+        parse_mode="agent"
+        if [ "$mode" = "claude_cmd" ]; then
+          def_title="${rel_sub%.md}"
+          def_title="/${def_title//\//:}"
+          parse_mode="claude_cmd"
+        elif [ "$mode" = "skill" ]; then
+          def_title="$(basename "$(dirname "$af")")"
+        else
+          def_title="$(basename "$af")"
+          def_title="${def_title%.prompt.md}"
+          def_title="${def_title%.mdc}"
+          def_title="${def_title%.md}"
+        fi
+        parse_template_file "$af" "$def_title" "$parse_mode"
+        raw_titles+=("${badge} ${PARSED_TITLE}")
+        raw_bodies+=("$PARSED_BODY")
+        raw_paths+=("$af")
+        raw_rel_paths+=("${af#"${project_root}/"}")
+        raw_kinds+=("agent")
+      done
+    done
+  fi
+
+  # 3. Global templates (~/.config/mux-prompter/templates/**/*.md)
   for file in "${md_files[@]}"; do
     [ ! -f "$file" ] && continue
-    local first_line title body
-    first_line=$(head -n 1 "$file" | tr -d '\r')
-    if [[ "$first_line" =~ ^#[[:space:]]*(.+) ]]; then
-      title="${BASH_REMATCH[1]}"
-      body=$(sed '1d' "$file" | tr -d '\r' | awk 'NF {found=1} found {print}')
-    else
-      title="$(basename "$file" .md)"
-      body="$(tr -d '\r' < "$file")"
-    fi
-    title=$(printf '%s' "$title" | tr '\t\r' '  ' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
-    raw_titles+=("$title")
-    raw_bodies+=("$body")
+    parse_template_file "$file" "$(basename "$file" .md)" "none"
+    raw_titles+=("$PARSED_TITLE")
+    raw_bodies+=("$PARSED_BODY")
     raw_paths+=("$file")
+    raw_rel_paths+=("${file#"${TEMPLATES_DIR}/"}")
+    raw_kinds+=("global")
   done
 
   # Resolve duplicate titles by appending relative path for unambiguous display & lookup
@@ -722,6 +1081,8 @@ load_templates() {
     local t="${raw_titles[$i]}"
     local p="${raw_paths[$i]}"
     local b="${raw_bodies[$i]}"
+    local rel_p="${raw_rel_paths[$i]}"
+    local k="${raw_kinds[$i]}"
     local dup_count=0
     for other_t in "${raw_titles[@]}"; do
       if [ "$other_t" == "$t" ]; then
@@ -730,37 +1091,66 @@ load_templates() {
     done
     local display_title="$t"
     if [ "$dup_count" -gt 1 ]; then
-      local rel_p="${p#"${TEMPLATES_DIR}/"}"
-      display_title="${t} (${rel_p})"
+      local safe_rel_p="$rel_p"
+      safe_rel_p="${safe_rel_p//$'\t'/ }"
+      safe_rel_p="${safe_rel_p//$'\r'/ }"
+      safe_rel_p="${safe_rel_p//$'\n'/ }"
+      display_title="${t} (${safe_rel_p})"
     fi
     TEMPLATES_TITLES+=("$display_title")
     TEMPLATES_BODIES+=("$b")
     TEMPLATES_PATHS+=("$p")
+    TEMPLATES_KINDS+=("$k")
   done
 }
 
 # Resolve candidate generator command for custom variables
 get_var_cmd() {
   local target_var="$1"
-  # 1. Check _vars.txt
+  local cmd_line=""
+
+  # 0. Optional project-local variable generators (opt-in via PROMPTER_TRUSTED_PROJECT_DIRS or PROMPTER_ALLOW_PROJECT_VARS=1)
+  if [ "${PROMPTER_DISABLE_PROJECT_TEMPLATES:-0}" != "1" ]; then
+    local project_root=""
+    project_root=$(resolve_project_root 2>/dev/null) || project_root=""
+    if [ -n "$project_root" ] && [ -d "${project_root}/.mux-prompter" ] && is_project_vars_allowed "$project_root"; then
+      local proj_vars_file
+      for proj_vars_file in "${project_root}/.mux-prompter/_vars.txt" "${project_root}/.mux-prompter/templates/_vars.txt"; do
+        if [ -f "$proj_vars_file" ]; then
+          cmd_line=$(tr -d '\r' < "$proj_vars_file" 2>/dev/null | grep -E '^[$][[:space:]]*'"${target_var}"'[[:space:]]*:' | head -n 1)
+          if [ -n "$cmd_line" ]; then
+            echo "$cmd_line" | cut -d':' -f2- | sed 's/^[[:space:]]*//'
+            return 0
+          fi
+        fi
+      done
+      while IFS= read -r -d '' f; do
+        cmd_line=$(tr -d '\r' < "$f" 2>/dev/null | grep -E '^[$][[:space:]]*'"${target_var}"'[[:space:]]*:' | head -n 1)
+        if [ -n "$cmd_line" ]; then
+          echo "$cmd_line" | cut -d':' -f2- | sed 's/^[[:space:]]*//'
+          return 0
+        fi
+      done < <(find "${project_root}/.mux-prompter" -type f -name "*.md" -print0 2>/dev/null | sort -z)
+    fi
+  fi
+
+  # 1. Check global _vars.txt
   if [ -f "$VARS_FILE" ]; then
-    local cmd_line
-    cmd_line=$(grep -E '^[$][[:space:]]*'"${target_var}"'[[:space:]]*:' "$VARS_FILE" 2>/dev/null | head -n 1)
+    cmd_line=$(tr -d '\r' < "$VARS_FILE" 2>/dev/null | grep -E '^[$][[:space:]]*'"${target_var}"'[[:space:]]*:' | head -n 1)
     if [ -n "$cmd_line" ]; then
       echo "$cmd_line" | cut -d':' -f2- | sed 's/^[[:space:]]*//'
       return 0
     fi
   fi
-  # 2. Check across all markdown templates (including subdirectories)
+  # 2. Check across all global markdown templates (including subdirectories)
   if [ -d "$TEMPLATES_DIR" ]; then
-    local cmd_line=""
     while IFS= read -r -d '' f; do
-      cmd_line=$(grep -E '^[$][[:space:]]*'"${target_var}"'[[:space:]]*:' "$f" 2>/dev/null | head -n 1)
+      cmd_line=$(tr -d '\r' < "$f" 2>/dev/null | grep -E '^[$][[:space:]]*'"${target_var}"'[[:space:]]*:' | head -n 1)
       if [ -n "$cmd_line" ]; then
         echo "$cmd_line" | cut -d':' -f2- | sed 's/^[[:space:]]*//'
         return 0
       fi
-    done < <(find "$TEMPLATES_DIR" -type f -name "*.md" -print0 2>/dev/null)
+    done < <(find "$TEMPLATES_DIR" -type f -name "*.md" -print0 2>/dev/null | sort -z)
   fi
   return 1
 }
@@ -1790,6 +2180,16 @@ resolve_placeholders() {
     values+=("$SELECTED_TEXT")
   fi
 
+  # 10.5. {{project_context}} (project agent instruction files: AGENTS.md, CLAUDE.md, GEMINI.md, etc.)
+  if [[ "$prompt" == *"{{project_context}}"* ]]; then
+    local tok="__${nonce}_PROJECTCONTEXT__"
+    prompt=$(safe_replace "$prompt" "{{project_context}}" "$tok")
+    local ctx_val
+    ctx_val=$(collect_project_context "$is_preview")
+    tokens+=("$tok")
+    values+=("$ctx_val")
+  fi
+
   # 11. Final token replacement (single-pass non-recursive resolution)
   for i in "${!tokens[@]}"; do
     prompt=$(safe_replace "$prompt" "${tokens[$i]}" "${values[$i]}")
@@ -1800,6 +2200,10 @@ resolve_placeholders() {
 
 # --- Handle Option List Modes (for fzf reload) ---
 if [ "$1" == "--list-templates" ]; then
+  LIST_CWD="${PROMPTER_WORKSPACE_CWD:-$(mux_get_workspace_cwd "$HERDR_PLUGIN_CONTEXT_JSON")}"
+  if [ -n "$LIST_CWD" ] && [ -d "$LIST_CWD" ]; then
+    cd "$LIST_CWD" || exit 1
+  fi
   load_templates
   for title in "${TEMPLATES_TITLES[@]}"; do
     [ -n "$title" ] && echo "$title"
@@ -1814,6 +2218,10 @@ if [ "$1" == "--list-history" ]; then
 fi
 
 if [ "$1" == "--list-all" ]; then
+  LIST_CWD="${PROMPTER_WORKSPACE_CWD:-$(mux_get_workspace_cwd "$HERDR_PLUGIN_CONTEXT_JSON")}"
+  if [ -n "$LIST_CWD" ] && [ -d "$LIST_CWD" ]; then
+    cd "$LIST_CWD" || exit 1
+  fi
   load_history_options
   load_templates
   for title in "${TEMPLATES_TITLES[@]}"; do
@@ -1877,7 +2285,13 @@ if [ "$1" == "--preview-only" ]; then
   
   if [ -z "$TEMPLATE_BODY" ]; then
     if [ "$SELECTED_TITLE" == "🔧 Edit Templates" ]; then
-      echo "Open templates directory: $TEMPLATES_DIR"
+      echo "Global templates directory: $TEMPLATES_DIR"
+      if [ "${PROMPTER_DISABLE_PROJECT_TEMPLATES:-0}" != "1" ]; then
+        preview_proj_root=$(resolve_project_root 2>/dev/null) || preview_proj_root=""
+        if [ -n "$preview_proj_root" ]; then
+          echo "Project templates directory: ${preview_proj_root}/.mux-prompter/templates"
+        fi
+      fi
     else
       echo "No template found."
     fi
@@ -1908,6 +2322,7 @@ fi
 TARGET_PANES=("$TARGET_PANE_ID")
 
 # Export variables for child fzf reload processes
+PROMPTER_WORKSPACE_CWD="$WORKSPACE_CWD"
 export HERDR_BIN
 export TMUX_BIN
 export ZELLIJ_BIN
@@ -1919,6 +2334,7 @@ export TEMPLATES_DIR
 export VARS_FILE
 export HISTORY_FILE
 export HERDR_PLUGIN_CONTEXT_JSON
+export PROMPTER_WORKSPACE_CWD
 export SCRIPT_PATH
 
 # Main selection and execution loop
@@ -1980,8 +2396,16 @@ while true; do
       fi
     fi
     
+    edit_project_root=""
+    if [ "${PROMPTER_DISABLE_PROJECT_TEMPLATES:-0}" != "1" ]; then
+      edit_project_root=$(resolve_project_root 2>/dev/null) || edit_project_root=""
+    fi
+
     # Prompt user to choose template to edit or create new template
     edit_choices=("➕ [Create New Template]")
+    if [ -n "$edit_project_root" ]; then
+      edit_choices+=("➕ [Create Project Template]")
+    fi
     for i in "${!TEMPLATES_TITLES[@]}"; do
       rel_name=$(basename "${TEMPLATES_PATHS[$i]}")
       edit_choices+=("${TEMPLATES_TITLES[$i]} (${rel_name})")
@@ -2010,17 +2434,23 @@ while true; do
     
     # Handle deletion via Ctrl-D
     if [ "$key_pressed" == "ctrl-d" ]; then
-      if [ "$selected_edit" == "➕ [Create New Template]" ]; then
+      if [ "$selected_edit" == "➕ [Create New Template]" ] || [ "$selected_edit" == "➕ [Create Project Template]" ]; then
         continue
       fi
       target_del_file=""
+      target_del_kind=""
       for i in "${!TEMPLATES_TITLES[@]}"; do
         rel_name=$(basename "${TEMPLATES_PATHS[$i]}")
         if [ "$selected_edit" == "${TEMPLATES_TITLES[$i]} (${rel_name})" ]; then
           target_del_file="${TEMPLATES_PATHS[$i]}"
+          target_del_kind="${TEMPLATES_KINDS[$i]}"
           break
         fi
       done
+      if [ "$target_del_kind" == "agent" ]; then
+        echo "Cannot delete imported agent definition from Edit Templates." >&2
+        continue
+      fi
       if [ -n "$target_del_file" ] && [ -f "$target_del_file" ]; then
         echo -n "Delete template '$(basename "$target_del_file")'? [y/N]: " >&2
         read -r confirm_del
@@ -2033,18 +2463,23 @@ while true; do
     fi
     
     target_edit_file=""
-    if [ "$selected_edit" == "➕ [Create New Template]" ]; then
+    if [ "$selected_edit" == "➕ [Create New Template]" ] || [ "$selected_edit" == "➕ [Create Project Template]" ]; then
       echo -n "Enter new template title (or Enter to cancel): " >&2
       read -r new_title
       if [ -z "$new_title" ]; then
         continue
       fi
       new_slug=$(slugify "$new_title")
-      target_edit_file="${TEMPLATES_DIR}/${new_slug}.md"
+      target_base_dir="$TEMPLATES_DIR"
+      if [ "$selected_edit" == "➕ [Create Project Template]" ] && [ -n "$edit_project_root" ]; then
+        target_base_dir="${edit_project_root}/.mux-prompter/templates"
+        mkdir -p "$target_base_dir" 2>/dev/null || true
+      fi
+      target_edit_file="${target_base_dir}/${new_slug}.md"
       count=1
       while [ -f "$target_edit_file" ]; do
         count=$((count + 1))
-        target_edit_file="${TEMPLATES_DIR}/${new_slug}-${count}.md"
+        target_edit_file="${target_base_dir}/${new_slug}-${count}.md"
       done
       {
         echo "# ${new_title}"

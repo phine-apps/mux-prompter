@@ -44,6 +44,7 @@ By pressing a simple shortcut, a dynamic `fzf` UI pops up, allowing you to pick 
 - 🔍 **Interactive Fuzzy Picking**: Search templates using `fzf` with a side-by-side live resolved preview.
 - 🤖 **Auto-Context Resolution**: Automatically gathers terminal logs, git diffs, branch names, file contents, and error tracebacks via `{{placeholders}}`.
 - 🎯 **Interactive Inputs**: Interactively prompt for missing variables, choose target panes, or pick files on-the-fly.
+- 📂 **Project-Local Templates & Agent Import**: Automatically discovers `.mux-prompter/` templates and imports existing AI agent definitions (`.claude/commands`, `.claude/skills`, `.cursor/rules`, `.github/prompts`, `.windsurf/workflows`, `.codex/prompts`) plus `{{project_context}}`.
 - 📜 **Prompt History**: Automatically saves sent prompts so you can re-use previous prompts easily with `Ctrl-R`.
 
 ---
@@ -185,6 +186,7 @@ You can use any of the following placeholders inside your prompt templates:
 | `{{git_status}}`      | Concise git status (`git status -s`)                  | ` M src/main.rs`        |
 | `{{git_branch}}`      | Current active git branch name                        | `main` or `feature-xyz` |
 | `{{git_conflicts}}`   | Extracts conflict blocks (`<<<<<<<`–`>>>>>>>`) with context | Conflicted hunks  |
+| `{{project_context}}` | Collects project agent instructions (`AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.github/copilot-instructions.md`) | Combined project rules |
 
 ### 🖥️ Terminal & Pane Context
 
@@ -257,12 +259,28 @@ I ran `{{last_command}}` and encountered this error:
 Please analyze and fix this.
 ```
 
+### Project-Local Templates & Auto-Importing Existing Agent Definitions
+
+Mux Prompter automatically detects the current repository root (or working directory) and surfaces project-scoped prompts at the top of the `fzf` menu:
+
+1. **Project-Local Templates (`📁 [Project]`)**: Any `.md` file under `<repo>/.mux-prompter/` (including `<repo>/.mux-prompter/templates/`) is loaded automatically.
+2. **Existing AI Agent Definitions (`🤖 [...]`)**: Automatically imports reusable commands, skills, rules, and workflows (stripping YAML frontmatter and converting Claude Code's `$ARGUMENTS` to `{{input}}`):
+   - **Claude Code**: `.claude/commands/**/*.md` (`/ns:cmd`), `.claude/skills/**/SKILL.md`
+   - **Cursor**: `.cursor/commands/**/*.md`, `.cursor/rules/**/*.{mdc,md}`
+   - **GitHub Copilot**: `.github/prompts/**/*.prompt.md`
+   - **Windsurf**: `.windsurf/workflows/**/*.md`
+   - **Codex**: `.codex/prompts/**/*.md`
+3. **Project Context Placeholder (`{{project_context}}`)**: Automatically gathers `AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `GEMINI.md`, `.cursorrules`, and `.github/copilot-instructions.md` from the project root.
+
+> **Security note on project-local `_vars.txt`**: Because custom variable generators execute shell commands, project-local `.mux-prompter/_vars.txt` generators are **disabled by default**. To opt in safely for specific repositories, list their root paths in `export PROMPTER_TRUSTED_PROJECT_DIRS="/path/to/repo1:/path/to/repo2"` (avoid exporting `PROMPTER_ALLOW_PROJECT_VARS=1` globally in your shell profile, as it permits execution across all repositories; use it only for one-shot invocations).
+
 ### Edit & Delete Templates via UI
 
 Select **`🔧 Edit Templates`** from the `fzf` UI to:
 - **`Enter`**: Open and edit the selected template file in your `$VISUAL` or `$EDITOR` (`nvim`, `vi`, `nano`, or editors with flags like `code --wait`).
-- **`Ctrl-D`**: Delete the selected template file (with interactive `y/N` confirmation).
-- **`➕ [Create New Template]`**: Create and name a new `.md` template on-the-fly.
+- **`Ctrl-D`**: Delete the selected global or project-local template file (with interactive `y/N` confirmation; imported agent definitions are protected from deletion).
+- **`➕ [Create New Template]`**: Create and name a new global `.md` template on-the-fly.
+- **`➕ [Create Project Template]`**: Create a new project-local `.md` template under `<repo>/.mux-prompter/templates/`.
 - **`Esc`**: Return to the main template menu. Closing your editor also returns you to the main menu automatically.
 
 ### Custom Variable Candidate Generators (`$ name: command`)
@@ -314,6 +332,10 @@ export MUX_BACKEND="herdr"   # Force Herdr backend
 | `HERDR_BIN_PATH` | Custom path to `herdr` executable | `herdr` |
 | `PROMPTER_CALLER_PANE` | Originating pane ID in tmux / Zellij (passed automatically by popup binding) | Current pane |
 | `PROMPTER_TARGET_PANE` | Explicitly targets a specific pane ID for prompt injection | Detected active pane |
+| `PROMPTER_DISABLE_PROJECT_TEMPLATES` | Set to `1` to disable project-local templates and agent definition auto-import (does not disable `{{project_context}}`) | `0` |
+| `PROMPTER_IMPORT_AGENTS` | Set to `0` to disable auto-importing `.claude/`, `.cursor/`, `.github/prompts/`, etc. | `1` |
+| `PROMPTER_TRUSTED_PROJECT_DIRS` | Colon-separated list of trusted repository roots allowed to execute project-local `$ var: cmd` generators | (empty) |
+| `PROMPTER_ALLOW_PROJECT_VARS` | Set to `1` to allow executing project-local `$ var: cmd` generators globally (use per-invocation; prefer `PROMPTER_TRUSTED_PROJECT_DIRS`) | `0` |
 
 ---
 
