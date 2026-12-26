@@ -742,10 +742,10 @@ is_project_vars_allowed() {
     return 0
   fi
   if [ -n "${PROMPTER_TRUSTED_PROJECT_DIRS:-}" ] && [ -n "$project_root" ]; then
-    local old_ifs="$IFS"
+    local trusted_entries=()
+    IFS=':' read -r -a trusted_entries <<< "$PROMPTER_TRUSTED_PROJECT_DIRS"
     local entry entry_real
-    IFS=':'
-    for entry in $PROMPTER_TRUSTED_PROJECT_DIRS; do
+    for entry in "${trusted_entries[@]}"; do
       [ -z "$entry" ] && continue
       if [ -d "$entry" ]; then
         entry_real=$(cd "$entry" 2>/dev/null && pwd -P) || entry_real="$entry"
@@ -753,11 +753,9 @@ is_project_vars_allowed() {
         entry_real="${entry%/}"
       fi
       if [ "${entry_real%/}" = "${project_root%/}" ]; then
-        IFS="$old_ifs"
         return 0
       fi
     done
-    IFS="$old_ifs"
   fi
   return 1
 }
@@ -770,7 +768,7 @@ parse_template_file() {
   local agent_mode="${3:-none}" # none | agent | claude_cmd
 
   local parsed_out
-  parsed_out=$(DEFAULT_TITLE="$default_title" AGENT_MODE="$agent_mode" awk '
+  parsed_out=$(LC_ALL=C DEFAULT_TITLE="$default_title" AGENT_MODE="$agent_mode" awk '
     function trim(s) {
       sub(/^[ \t]+/, "", s)
       sub(/[ \t]+$/, "", s)
@@ -784,6 +782,24 @@ parse_template_file() {
         c2 = substr(s, n, 1)
         if ((c1 == "\"" && c2 == "\"") || (c1 == "\047" && c2 == "\047")) {
           s = substr(s, 2, n - 2)
+        }
+      }
+      return s
+    }
+    function utf8_truncate(s, max_chars, cut_chars,    n, p, b, chars, cut_byte) {
+      n = length(s)
+      chars = 0
+      cut_byte = n
+      for (p = 1; p <= n; p++) {
+        b = substr(s, p, 1)
+        if (b !~ /^[\200-\277]$/) {
+          chars++
+          if (chars == cut_chars + 1) {
+            cut_byte = p - 1
+          }
+          if (chars > max_chars) {
+            return substr(s, 1, cut_byte) "..."
+          }
         }
       }
       return s
@@ -863,10 +879,7 @@ parse_template_file() {
         } else if (agent_mode != "none") {
           base_label = (agent_mode == "claude_cmd" || fm_name == "") ? default_title : fm_name
           if (fm_desc != "") {
-            short_desc = fm_desc
-            if (length(short_desc) > 60) {
-              short_desc = substr(short_desc, 1, 57) "..."
-            }
+            short_desc = utf8_truncate(fm_desc, 60, 57)
             title = base_label " — " short_desc
           } else {
             title = base_label
@@ -2254,7 +2267,11 @@ if [ "$1" == "--preview-only" ]; then
   
   # Parse context for preview
   TARGET_PANE_ID=$(mux_get_target_pane_id "$CONTEXT_JSON")
-  WORKSPACE_CWD=$(mux_get_workspace_cwd "$CONTEXT_JSON")
+  if [ -z "$3" ] && [ -n "${PROMPTER_WORKSPACE_CWD:-}" ]; then
+    WORKSPACE_CWD="$PROMPTER_WORKSPACE_CWD"
+  else
+    WORKSPACE_CWD=$(mux_get_workspace_cwd "$CONTEXT_JSON")
+  fi
   SELECTED_TEXT=$(mux_get_selected_text "$CONTEXT_JSON")
   
   if [ -n "$WORKSPACE_CWD" ] && [ -d "$WORKSPACE_CWD" ]; then

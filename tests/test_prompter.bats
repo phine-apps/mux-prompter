@@ -1997,6 +1997,56 @@ EOF
   [[ "$output" != *$'\t'* ]]
 }
 
+@test "P-12: parse_template_file truncates long multibyte UTF-8 descriptions without corrupting characters" {
+  mkdir -p "$MOCK_GIT_DIR/.claude/skills/jp-audit"
+  cat << 'EOF' > "$MOCK_GIT_DIR/.claude/skills/jp-audit/SKILL.md"
+---
+name: jp-audit
+description: A日本語の長い説明文をここに書いてバイト境界ではなく文字単位で安全に切り詰められるかを検証するテスト用の非常に長い説明文ですさらに文字数を増やして六十文字を超えるようにします
+---
+本文です。
+EOF
+
+  run bash -c "
+    cd '$MOCK_GIT_DIR' || exit 1
+    eval \"\$(sed '/^# --- Handle Option List Modes/,\$d' '$PROMPTER_SCRIPT')\"
+    parse_template_file '$MOCK_GIT_DIR/.claude/skills/jp-audit/SKILL.md' 'jp-audit' 'agent'
+    python3 -c 'import sys; s = sys.argv[1]; s.encode(\"utf-8\").decode(\"utf-8\"); assert s.endswith(\"...\"), s; print(s)' \"\$PARSED_TITLE\"
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == "jp-audit — A日本語の長い説明文"* ]]
+  [[ "$output" == *"..." ]]
+}
+
+@test "P-13: PROMPTER_TRUSTED_PROJECT_DIRS does not perform glob expansion on wildcards" {
+  mkdir -p "$MOCK_GIT_DIR/.mux-prompter"
+  # shellcheck disable=SC2016
+  printf '$ service: echo "wildcard-bypass"\n' > "$MOCK_GIT_DIR/.mux-prompter/_vars.txt"
+  local parent_glob
+  parent_glob="$(dirname "$MOCK_GIT_DIR")/*"
+
+  PROMPTER_TRUSTED_PROJECT_DIRS="$parent_glob" run bash -c "
+    cd '$MOCK_GIT_DIR' || exit 1
+    eval \"\$(sed '/^# --- Handle Option List Modes/,\$d' '$PROMPTER_SCRIPT')\"
+    get_var_cmd 'service'
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"frontend"* ]]
+  [[ "$output" != *"wildcard-bypass"* ]]
+}
+
+@test "P-14: --preview-only respects PROMPTER_WORKSPACE_CWD when invoked without explicit context arg" {
+  mkdir -p "$MOCK_GIT_DIR/.mux-prompter"
+  cat << 'EOF' > "$MOCK_GIT_DIR/.mux-prompter/cwd-check.md"
+# CWD Check
+Resolved from exported workspace CWD.
+EOF
+
+  PROMPTER_WORKSPACE_CWD="$MOCK_GIT_DIR" HERDR_PLUGIN_CONTEXT_JSON="" run bash "$PROMPTER_SCRIPT" --preview-only "📁 [Project] CWD Check"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Resolved from exported workspace CWD." ]
+}
+
 
 
 
