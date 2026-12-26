@@ -1510,7 +1510,8 @@ extract_pane_id_from_line() {
   if [[ "$clean_line" =~ ^Pane[[:space:]]+([a-zA-Z0-9_-]+) ]]; then
     pid="${BASH_REMATCH[1]}"
   elif [[ "$clean_line" == *"|"* ]]; then
-    local rhs rhs_first
+    local lhs rhs rhs_first
+    lhs="${clean_line%%|*}"
     rhs="${clean_line#*|}"
     rhs_first=$(printf '%s' "$rhs" | awk '{print $1}')
     if [[ "$rhs_first" =~ ^(%[0-9]+|terminal_[0-9]+|surface:[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]+:p[a-zA-Z0-9_-]+)$ ]]; then
@@ -1519,7 +1520,7 @@ extract_pane_id_from_line() {
       pid=$(printf '%s' "$rhs" | grep -oE "(%[0-9]+|terminal_[0-9]+|surface:[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]+:p[a-zA-Z0-9_-]+)" | head -n 1)
     fi
     if [ -z "$pid" ]; then
-      pid="$rhs_first"
+      pid=$(printf '%s' "$lhs" | grep -oE "(%[0-9]+|terminal_[0-9]+|surface:[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]+:p[a-zA-Z0-9_-]+)" | head -n 1)
     fi
   else
     pid=$(printf '%s' "$clean_line" | grep -oE "(%[0-9]+|terminal_[0-9]+|surface:[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]+:p[a-zA-Z0-9_-]+)" | head -n 1)
@@ -1555,7 +1556,7 @@ format_pane_choose_options() {
 get_pane_preview_window() {
   local cols=""
   if [ -r /dev/tty ]; then
-    cols=$(stty size </dev/tty 2>/dev/null | awk '{print $2}')
+    cols=$({ stty size </dev/tty; } 2>/dev/null | awk '{print $2}')
   fi
   if [ -z "$cols" ] && [ -n "${COLUMNS:-}" ]; then
     cols="$COLUMNS"

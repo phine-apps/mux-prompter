@@ -2497,6 +2497,7 @@ EOF
     printf '%s\n' \"\$(extract_pane_id_from_line 'terminal_99 | terminal_2 (zsh) (/repo)')\"
     printf '%s\n' \"\$(extract_pane_id_from_line 'Pane terminal_5 (zsh)')\"
     printf '%s\n' \"\$(extract_pane_id_from_line 'w1:p2 (zsh)')\"
+    printf '%s\n' \"\$(extract_pane_id_from_line 'w2:p1 | No Label (/mock/home)')\"
   "
   [ "$status" -eq 0 ]
   [ "${lines[0]}" = "w2:p3" ]
@@ -2504,6 +2505,7 @@ EOF
   [ "${lines[2]}" = "terminal_2" ]
   [ "${lines[3]}" = "terminal_5" ]
   [ "${lines[4]}" = "w1:p2" ]
+  [ "${lines[5]}" = "w2:p1" ]
 }
 
 @test "M-13: {{pane:target}} preserves trailing newline when inline at EOL and strips standalone lines" {
