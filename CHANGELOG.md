@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-26
+
+### Added
+- **Project-local templates & AI agent definition auto-import**: Automatically discovers `.mux-prompter/` templates (`📁 [Project]`) and imports reusable commands, skills, rules, and workflows (`🤖 [...]`) from Claude Code (`.claude/commands`, `.claude/skills`), Cursor (`.cursor/commands`, `.cursor/rules`), GitHub Copilot (`.github/prompts`), Windsurf (`.windsurf/workflows`), and Codex (`.codex/prompts`), stripping YAML frontmatter and converting `$ARGUMENTS` to `{{input}}`. Added `➕ [Create Project Template]` to `🔧 Edit Templates` while protecting imported agent definitions from deletion.
+- **Project context placeholder & security controls**: Added `{{project_context}}` to collect project agent instructions (`AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.github/copilot-instructions.md`), along with `PROMPTER_DISABLE_PROJECT_TEMPLATES`, `PROMPTER_IMPORT_AGENTS`, `PROMPTER_TRUSTED_PROJECT_DIRS`, and `PROMPTER_ALLOW_PROJECT_VARS` environment variables (keeping project-local `_vars.txt` generators disabled by default).
+- **Inter-agent handoff**: Added `{{pane:target}}` to interactively select a destination pane while preserving originating pane context, `{{handoff_context}}` to bundle workspace, source pane ID, branch, git status, recent commits, diff stats, and the last 30 lines of originating pane logs, and the default `handoff-to-agent.md` template.
+- **Multi-pane & multi-worktree aggregation**: Added `{{panes:logs}}` (`{{panes:logs:lines=N}}`, `{{panes:logs:errors}}`) to aggregate cleaned logs or error excerpts across multiple panes, `{{git_worktrees:summary}}`, `{{git_worktree:diff}}`, and `{{git_worktrees:diff}}` to summarize or aggregate diffs and untracked files across git worktrees, and the default `aggregate-multi-pane.md` template.
+
+### Fixed
+- **Template parsing & preview hardening**: Hardened UTF-8 multibyte truncation for frontmatter descriptions, safe colon-delimited parsing of `PROMPTER_TRUSTED_PROJECT_DIRS`, and propagation of `PROMPTER_WORKSPACE_CWD` to `fzf` preview invocations.
+- **Handoff, multi-pane & worktree edge cases**: Eliminated `E2BIG` failures on >1 MB payloads in `safe_replace` (both `python3` and `awk` paths), refined `extract_pane_id_from_line` to ignore false matches in tab names while preserving legacy left-side pane ID support, fixed `{{pane:target}}` newline handling and rejected conflicting `{{pane:target}}` + `{{panes:choose}}` combinations, handled non-git directories and staged-only unborn-branch diffs in worktree previews/collection, and silenced headless `/dev/tty` warnings in `get_pane_preview_window`.
+
 ## [0.4.0] - 2026-11-14
 
 ### Added
