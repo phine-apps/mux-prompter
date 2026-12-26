@@ -54,7 +54,7 @@ if [[ "$args" == *"[Ctrl-R] History"* ]] || [[ "$args" == *"Select a prompt temp
     "cancel_changed_file") echo "Git Changed File Test" ; exit 0 ;;
     "hang_test")    echo "Hang Prevention Test" ; exit 0 ;;
     "selected_test") echo "Refactor Selected Code" ; exit 0 ;;
-    "delete_template")
+    "delete_template"|"delete_agent_template")
       if [ ! -f "$MOCK_LOG_DIR/deleted_once.flag" ]; then
         touch "$MOCK_LOG_DIR/deleted_once.flag"
         echo "🔧 Edit Templates"
@@ -114,6 +114,9 @@ fi
 if [[ "$args" == *"[Ctrl-D] Delete"* ]] || [[ "$args" == *"Select template to edit"* ]]; then
   if [ "$TEST_STAGE" == "delete_template" ]; then
     echo -e "ctrl-d\nReview Git Changes (review-git.md)"
+    exit 0
+  elif [ "$TEST_STAGE" == "delete_agent_template" ]; then
+    echo -e "ctrl-d\n${MOCK_EDIT_TARGET}"
     exit 0
   fi
 fi
