@@ -2454,6 +2454,179 @@ EOF
   [[ "$output" != *"INJECTED_SECRET"* ]]
 }
 
+@test "M-11: safe_replace handles >1.1MB payload without E2BIG (python3 and awk fallback)" {
+  local tmp_payload
+  tmp_payload=$(mktemp)
+  python3 -c 'import sys; sys.stdout.write("A" * 1200000 + "\n")' > "$tmp_payload"
+
+  # 1. python3 path
+  run bash -c "
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    payload=\$(cat '$tmp_payload'; printf 'x')
+    payload=\${payload%x}
+    res=\$(safe_replace 'HEAD {{val}} TAIL' '{{val}}' \"\$payload\")
+    printf '%s' \"\${#res}\"
+  "
+  [ "$status" -eq 0 ]
+  [ "$output" = "1200011" ]
+
+  # 2. awk fallback path (hide python3 via command wrapper)
+  run bash -c "
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    command() {
+      if [ \"\$1\" = '-v' ] && [ \"\$2\" = 'python3' ]; then
+        return 1
+      fi
+      builtin command \"\$@\"
+    }
+    payload=\$(cat '$tmp_payload'; printf 'x')
+    payload=\${payload%x}
+    res=\$(safe_replace 'HEAD {{val}} TAIL' '{{val}}' \"\$payload\")
+    printf '%s' \"\${#res}\"
+  "
+  rm -f "$tmp_payload"
+  [ "$status" -eq 0 ]
+  [ "$output" = "1200011" ]
+}
+
+@test "M-12: extract_pane_id_from_line ignores tab-name false matches before pipe" {
+  run bash -c "
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    printf '%s\n' \"\$(extract_pane_id_from_line 'Tab app:prod | w2:p3 (/repo)')\"
+    printf '%s\n' \"\$(extract_pane_id_from_line 'Tab 100%20 | w2:p3 (/repo)')\"
+    printf '%s\n' \"\$(extract_pane_id_from_line 'terminal_99 | terminal_2 (zsh) (/repo)')\"
+    printf '%s\n' \"\$(extract_pane_id_from_line 'Pane terminal_5 (zsh)')\"
+    printf '%s\n' \"\$(extract_pane_id_from_line 'w1:p2 (zsh)')\"
+  "
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "w2:p3" ]
+  [ "${lines[1]}" = "w2:p3" ]
+  [ "${lines[2]}" = "terminal_2" ]
+  [ "${lines[3]}" = "terminal_5" ]
+  [ "${lines[4]}" = "w1:p2" ]
+}
+
+@test "M-13: {{pane:target}} preserves trailing newline when inline at EOL and strips standalone lines" {
+  local mock_bin
+  mock_bin=$(mktemp -d)
+  cat << 'EOF' > "$mock_bin/fzf"
+#!/usr/bin/env bash
+echo 'Tab 1 | %5 (zsh)'
+EOF
+  chmod +x "$mock_bin/fzf"
+
+  # 1. Inline at end-of-line must keep the newline separating lines
+  run bash -c "
+    export PATH='$mock_bin':\"\$PATH\"
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    mux_list_panes() { printf 'Tab 1 | %%5 (zsh)\n'; }
+    prompt=\$(printf 'Header {{pane:target}}\nSecond line')
+    resolve_placeholders \"\$prompt\" 'false' 2>/dev/null
+    printf 'TARGET=%s\n---BODY---\n%s\n' \"\${TARGET_PANES[0]}\" \"\$RESOLVED_PROMPT\"
+  "
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "TARGET=%5" ]
+  [ "${lines[1]}" = "---BODY---" ]
+  [ "${lines[2]}" = "Header " ]
+  [ "${lines[3]}" = "Second line" ]
+
+  # 2. Standalone and consecutive standalone lines are cleanly removed
+  run bash -c "
+    export PATH='$mock_bin':\"\$PATH\"
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    mux_list_panes() { printf 'Tab 1 | %%5 (zsh)\n'; }
+    prompt=\$(printf '{{pane:target}}\nLine 1\n{{pane:target}}\n{{pane:target}}\nLine 2')
+    resolve_placeholders \"\$prompt\" 'false' 2>/dev/null
+    printf '%s\n' \"\$RESOLVED_PROMPT\"
+  "
+  rm -rf "$mock_bin"
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "Line 1" ]
+  [ "${lines[1]}" = "Line 2" ]
+  [ "${#lines[@]}" -eq 2 ]
+}
+
+@test "M-14: {{pane:target}} combined with {{panes:choose}} aborts with error" {
+  run bash -c "
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    resolve_placeholders 'Target: {{pane:target}} Choose: {{panes:choose}}' 'false'
+    echo 'SHOULD_NOT_REACH'
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Error: {{pane:target}} and {{panes:choose}} cannot be combined in the same template."* ]]
+  [[ "$output" != *"SHOULD_NOT_REACH"* ]]
+}
+
+@test "M-15: collect_worktree_diff reports non-git directory cleanly" {
+  local non_git_dir
+  non_git_dir=$(mktemp -d)
+  run bash -c "
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    collect_worktree_diff '$non_git_dir'
+  "
+  rm -rf "$non_git_dir"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"=== Worktree: $non_git_dir ==="* ]]
+  [[ "$output" == *"(not a git worktree)"* ]]
+}
+
+@test "M-16: git_worktree(s):diff preview command shows staged-only changes on unborn branch" {
+  local unborn_dir mock_bin
+  unborn_dir=$(mktemp -d)
+  mock_bin=$(mktemp -d)
+
+  git -C "$unborn_dir" init -q
+  printf 'hello unborn\n' > "$unborn_dir/staged_only.txt"
+  git -C "$unborn_dir" add staged_only.txt
+
+  # Mock fzf to execute its --preview command against the selected worktree path ({2})
+  cat << 'EOF' > "$mock_bin/fzf"
+#!/usr/bin/env bash
+preview_cmd=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --preview=*)
+      preview_cmd="${1#--preview=}"
+      shift
+      ;;
+    --preview)
+      preview_cmd="$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+IFS= read -r first_line || true
+wt_path="${first_line##*	}"
+eval "${preview_cmd//\{2\}/\"\$wt_path\"}" >&2
+printf '%s\n' "$first_line"
+EOF
+  chmod +x "$mock_bin/fzf"
+
+  run bash -c "
+    export PATH='$mock_bin':\"\$PATH\"
+    unset HERDR_PLUGIN_CONTEXT_JSON
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    cd '$unborn_dir' || exit 1
+    resolve_placeholders 'Single: {{git_worktree:diff}}' 'false'
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"staged_only.txt"* ]]
+
+  run bash -c "
+    export PATH='$mock_bin':\"\$PATH\"
+    unset HERDR_PLUGIN_CONTEXT_JSON
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    cd '$unborn_dir' || exit 1
+    resolve_placeholders 'Multi: {{git_worktrees:diff}}' 'false'
+  "
+  rm -rf "$unborn_dir" "$mock_bin"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"staged_only.txt"* ]]
+}
+
 
 
 

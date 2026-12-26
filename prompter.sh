@@ -42,21 +42,55 @@ safe_replace() {
   local content="$1"
   local target="$2"
   local replacement="$3"
-  
+
+  if [ -z "$target" ]; then
+    printf '%s' "$content"
+    return 0
+  fi
+
+  local t_file r_file rc=0
+  t_file=$(mktemp) || return 1
+  r_file=$(mktemp) || { rm -f "$t_file"; return 1; }
+
   if command -v python3 &>/dev/null; then
-    printf '%s' "$content" | python3 -c "import sys; print(sys.stdin.read().replace(sys.argv[1], sys.argv[2]), end='')" "$target" "$replacement"
+    printf '%s' "$target" > "$t_file"
+    printf '%s' "$replacement" > "$r_file"
+    printf '%s' "$content" | python3 -c 'import sys
+with open(sys.argv[1], "rb") as tf:
+    t = tf.read()
+with open(sys.argv[2], "rb") as rf:
+    r = rf.read()
+sys.stdout.buffer.write(sys.stdin.buffer.read().replace(t, r))' "$t_file" "$r_file" || rc=$?
   else
-    # Fallback to awk using ENVIRON to prevent -v escape sequence mangling and literal index/substr replacement
-    printf '%s' "$content" | TARGET="$target" REPLACEMENT="$replacement" awk '
+    # Pass target/replacement via temp files with a trailing sentinel char to avoid E2BIG and preserve trailing newlines in BSD/GNU awk
+    printf '%sx' "$target" > "$t_file"
+    printf '%sx' "$replacement" > "$r_file"
+    printf '%sx' "$content" | TFILE="$t_file" RFILE="$r_file" awk '
+      function read_file_exact(path,    line, buf, first) {
+        buf = ""
+        first = 1
+        while ((getline line < path) > 0) {
+          buf = first ? line : buf "\n" line
+          first = 0
+        }
+        close(path)
+        if (length(buf) > 0) {
+          buf = substr(buf, 1, length(buf) - 1)
+        }
+        return buf
+      }
       BEGIN {
+        t = read_file_exact(ENVIRON["TFILE"])
+        r = read_file_exact(ENVIRON["RFILE"])
         content = ""
       }
       {
         content = (NR == 1) ? $0 : content "\n" $0
       }
       END {
-        t = ENVIRON["TARGET"]
-        r = ENVIRON["REPLACEMENT"]
+        if (length(content) > 0) {
+          content = substr(content, 1, length(content) - 1)
+        }
         if (t == "") {
           printf "%s", content
           exit
@@ -70,8 +104,11 @@ safe_replace() {
         out = out content
         printf "%s", out
       }
-    '
+    ' || rc=$?
   fi
+
+  rm -f "$t_file" "$r_file"
+  return "$rc"
 }
 
 # Strip ANSI CSI (including DEC private modes), OSC, charset sequences, and CR characters
@@ -1472,11 +1509,20 @@ extract_pane_id_from_line() {
   local pid=""
   if [[ "$clean_line" =~ ^Pane[[:space:]]+([a-zA-Z0-9_-]+) ]]; then
     pid="${BASH_REMATCH[1]}"
+  elif [[ "$clean_line" == *"|"* ]]; then
+    local rhs rhs_first
+    rhs="${clean_line#*|}"
+    rhs_first=$(printf '%s' "$rhs" | awk '{print $1}')
+    if [[ "$rhs_first" =~ ^(%[0-9]+|terminal_[0-9]+|surface:[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]+:p[a-zA-Z0-9_-]+)$ ]]; then
+      pid="$rhs_first"
+    else
+      pid=$(printf '%s' "$rhs" | grep -oE "(%[0-9]+|terminal_[0-9]+|surface:[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]+:p[a-zA-Z0-9_-]+)" | head -n 1)
+    fi
+    if [ -z "$pid" ]; then
+      pid="$rhs_first"
+    fi
   else
     pid=$(printf '%s' "$clean_line" | grep -oE "(%[0-9]+|terminal_[0-9]+|surface:[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]+:p[a-zA-Z0-9_-]+)" | head -n 1)
-  fi
-  if [ -z "$pid" ]; then
-    pid=$(printf '%s' "$clean_line" | awk -F'|' '{print $2}' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | awk '{print $1}')
   fi
   if [ -z "$pid" ]; then
     pid=$(printf '%s' "$clean_line" | awk -F'|' '{print $1}' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^Surface[[:space:]]*//')
@@ -1718,6 +1764,10 @@ collect_worktree_diff() {
     printf '=== Worktree: [bare] %s ===\n(bare repository)' "$wt_path"
     return 0
   fi
+  if [ "$(safe_git -C "$wt_path" rev-parse --is-inside-work-tree 2>/dev/null)" != "true" ]; then
+    printf '=== Worktree: %s ===\n(not a git worktree)' "$wt_path"
+    return 0
+  fi
 
   local branch_label
   branch_label=$(safe_git -C "$wt_path" branch --show-current 2>/dev/null)
@@ -1916,13 +1966,28 @@ resolve_placeholders() {
 
   # 1.5. {{pane:target}} (resolve destination pane early, before interactive {{input}}, so cancellation never discards typed input)
   if [[ "$prompt" == *"{{pane:target}}"* ]]; then
+    if [ "$is_preview" != "true" ] && [[ "$prompt" == *"{{panes:choose}}"* ]]; then
+      echo "Error: {{pane:target}} and {{panes:choose}} cannot be combined in the same template." >&2
+      exit 0
+    fi
     local tok_nl="__${nonce}_PANETARGET_NL__"
     local tok_inline="__${nonce}_PANETARGET__"
     local has_nl=0 has_inline=0
-    if [[ "$prompt" == *"{{pane:target}}"$'\n'* ]]; then
-      prompt=$(safe_replace "$prompt" "{{pane:target}}"$'\n' "$tok_nl")
+    while [[ "$prompt" == "{{pane:target}}"$'\n'* ]]; do
+      prompt="${tok_nl}${prompt#"{{pane:target}}"$'\n'}"
       has_nl=1
-    fi
+    done
+    while [[ "$prompt" == *"${tok_nl}{{pane:target}}"$'\n'* ]]; do
+      prompt=$(safe_replace "$prompt" "${tok_nl}{{pane:target}}"$'\n' "${tok_nl}${tok_nl}")
+      has_nl=1
+    done
+    while [[ "$prompt" == *$'\n'"{{pane:target}}"$'\n'* ]]; do
+      prompt=$(safe_replace "$prompt" $'\n'"{{pane:target}}"$'\n' $'\n'"${tok_nl}")
+      has_nl=1
+      while [[ "$prompt" == *"${tok_nl}{{pane:target}}"$'\n'* ]]; do
+        prompt=$(safe_replace "$prompt" "${tok_nl}{{pane:target}}"$'\n' "${tok_nl}${tok_nl}")
+      done
+    done
     if [[ "$prompt" == *"{{pane:target}}"* ]]; then
       prompt=$(safe_replace "$prompt" "{{pane:target}}" "$tok_inline")
       has_inline=1
@@ -2181,7 +2246,7 @@ resolve_placeholders() {
       local preview_cmd selected_wt_lines
       # fzf preview evaluates $1 in a subshell
       # shellcheck disable=SC2016
-      preview_cmd='bash -c '\''if [ -d "$1" ]; then git --no-pager -C "$1" status -sb 2>/dev/null || echo "(bare repository)"; echo "---"; git --no-pager -C "$1" diff --stat HEAD 2>/dev/null || git --no-pager -C "$1" diff --stat 2>/dev/null; else echo "(directory missing)"; fi'\'' _ {2}'
+      preview_cmd='bash -c '\''if [ -d "$1" ]; then git --no-pager -C "$1" status -sb 2>/dev/null || echo "(bare repository)"; echo "---"; if git --no-pager -C "$1" rev-parse --verify HEAD >/dev/null 2>&1; then git --no-pager -C "$1" diff --stat HEAD 2>/dev/null; else git --no-pager -C "$1" diff --cached --stat 2>/dev/null; git --no-pager -C "$1" diff --stat 2>/dev/null; fi; else echo "(directory missing)"; fi'\'' _ {2}'
       selected_wt_lines=$(printf '%s\n' "$wt_options" | fzf \
         --layout=reverse \
         -m \
@@ -2226,7 +2291,7 @@ resolve_placeholders() {
       local preview_cmd selected_wt_line
       # fzf preview evaluates $1 in a subshell
       # shellcheck disable=SC2016
-      preview_cmd='bash -c '\''if [ -d "$1" ]; then git --no-pager -C "$1" status -sb 2>/dev/null || echo "(bare repository)"; echo "---"; git --no-pager -C "$1" diff --stat HEAD 2>/dev/null || git --no-pager -C "$1" diff --stat 2>/dev/null; else echo "(directory missing)"; fi'\'' _ {2}'
+      preview_cmd='bash -c '\''if [ -d "$1" ]; then git --no-pager -C "$1" status -sb 2>/dev/null || echo "(bare repository)"; echo "---"; if git --no-pager -C "$1" rev-parse --verify HEAD >/dev/null 2>&1; then git --no-pager -C "$1" diff --stat HEAD 2>/dev/null; else git --no-pager -C "$1" diff --cached --stat 2>/dev/null; git --no-pager -C "$1" diff --stat 2>/dev/null; fi; else echo "(directory missing)"; fi'\'' _ {2}'
       selected_wt_line=$(printf '%s\n' "$wt_options" | fzf \
         --layout=reverse \
         --delimiter=$'\t' \
@@ -2253,51 +2318,10 @@ resolve_placeholders() {
     if [ "$is_preview" == "true" ]; then
       wt_val="[Path of selected git worktree]"
     else
-      local porcelain_out
-      porcelain_out=$(safe_git worktree list --porcelain 2>/dev/null)
-      if [ -z "$porcelain_out" ]; then
-        echo "Not inside a git repository or no worktrees found." >&2
-        exit 0
-      fi
-
-      local current_wt=""
-      current_wt=$(safe_git rev-parse --show-toplevel 2>/dev/null)
-      if [ -n "$current_wt" ] && [ -d "$current_wt" ]; then
-        current_wt=$(cd "$current_wt" 2>/dev/null && pwd -P)
-      fi
-
       local wt_options
-      wt_options=$(printf '%s\n' "$porcelain_out" | CUR_WT="$current_wt" awk '
-        BEGIN {
-          cur = ENVIRON["CUR_WT"]
-        }
-        function flush_entry() {
-          if (path == "") return
-          if (is_bare) {
-            label = "bare"
-          } else if (branch != "") {
-            sub(/^refs\/heads\//, "", branch)
-            label = branch
-          } else if (is_detached) {
-            label = "detached" (head != "" ? " @ " substr(head, 1, 7) : "")
-          } else {
-            label = "unknown"
-          }
-          marker = (cur != "" && path == cur) ? "* " : "  "
-          printf "%s[%s] %s\t%s\n", marker, label, path, path
-          path = ""; head = ""; branch = ""; is_bare = 0; is_detached = 0
-        }
-        /^worktree / { flush_entry(); path = substr($0, 10); next }
-        /^HEAD /     { head = substr($0, 6); next }
-        /^branch /   { branch = substr($0, 8); next }
-        /^bare$/     { is_bare = 1; next }
-        /^detached$/ { is_detached = 1; next }
-        /^[[:space:]]*$/ { flush_entry(); next }
-        END { flush_entry() }
-      ')
-
+      wt_options=$(format_git_worktree_options 2>/dev/null) || wt_options=""
       if [ -z "$wt_options" ]; then
-        echo "No git worktrees found." >&2
+        echo "Not inside a git repository or no worktrees found." >&2
         exit 0
       fi
 
