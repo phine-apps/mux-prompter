@@ -42,21 +42,55 @@ safe_replace() {
   local content="$1"
   local target="$2"
   local replacement="$3"
-  
+
+  if [ -z "$target" ]; then
+    printf '%s' "$content"
+    return 0
+  fi
+
+  local t_file r_file rc=0
+  t_file=$(mktemp) || return 1
+  r_file=$(mktemp) || { rm -f "$t_file"; return 1; }
+
   if command -v python3 &>/dev/null; then
-    printf '%s' "$content" | python3 -c "import sys; print(sys.stdin.read().replace(sys.argv[1], sys.argv[2]), end='')" "$target" "$replacement"
+    printf '%s' "$target" > "$t_file"
+    printf '%s' "$replacement" > "$r_file"
+    printf '%s' "$content" | python3 -c 'import sys
+with open(sys.argv[1], "rb") as tf:
+    t = tf.read()
+with open(sys.argv[2], "rb") as rf:
+    r = rf.read()
+sys.stdout.buffer.write(sys.stdin.buffer.read().replace(t, r))' "$t_file" "$r_file" || rc=$?
   else
-    # Fallback to awk using ENVIRON to prevent -v escape sequence mangling and literal index/substr replacement
-    printf '%s' "$content" | TARGET="$target" REPLACEMENT="$replacement" awk '
+    # Pass target/replacement via temp files with a trailing sentinel char to avoid E2BIG and preserve trailing newlines in BSD/GNU awk
+    printf '%sx' "$target" > "$t_file"
+    printf '%sx' "$replacement" > "$r_file"
+    printf '%sx' "$content" | TFILE="$t_file" RFILE="$r_file" awk '
+      function read_file_exact(path,    line, buf, first) {
+        buf = ""
+        first = 1
+        while ((getline line < path) > 0) {
+          buf = first ? line : buf "\n" line
+          first = 0
+        }
+        close(path)
+        if (length(buf) > 0) {
+          buf = substr(buf, 1, length(buf) - 1)
+        }
+        return buf
+      }
       BEGIN {
+        t = read_file_exact(ENVIRON["TFILE"])
+        r = read_file_exact(ENVIRON["RFILE"])
         content = ""
       }
       {
         content = (NR == 1) ? $0 : content "\n" $0
       }
       END {
-        t = ENVIRON["TARGET"]
-        r = ENVIRON["REPLACEMENT"]
+        if (length(content) > 0) {
+          content = substr(content, 1, length(content) - 1)
+        }
         if (t == "") {
           printf "%s", content
           exit
@@ -70,8 +104,11 @@ safe_replace() {
         out = out content
         printf "%s", out
       }
-    '
+    ' || rc=$?
   fi
+
+  rm -f "$t_file" "$r_file"
+  return "$rc"
 }
 
 # Strip ANSI CSI (including DEC private modes), OSC, charset sequences, and CR characters
@@ -664,6 +701,28 @@ Please inspect the recent errors from another terminal pane and explain the caus
 ```
 {{pane:choose:errors}}
 ```
+EOF
+
+  cat << 'EOF' > "${TEMPLATES_DIR}/handoff-to-agent.md"
+# Handoff to Another Agent
+{{pane:target}}
+Please take over this task with the following context:
+
+{{handoff_context}}
+
+Next steps / instructions:
+{{input}}
+EOF
+
+  cat << 'EOF' > "${TEMPLATES_DIR}/aggregate-multi-pane.md"
+# Aggregate Multi-Pane & Worktree Status
+Please review the aggregated status and logs across panes/worktrees and summarize issues or next actions.
+
+## Worktrees
+{{git_worktrees:summary}}
+
+## Pane Logs
+{{panes:logs:lines=50}}
 EOF
 
   cat << 'EOF' > "$VARS_FILE"
@@ -1450,11 +1509,21 @@ extract_pane_id_from_line() {
   local pid=""
   if [[ "$clean_line" =~ ^Pane[[:space:]]+([a-zA-Z0-9_-]+) ]]; then
     pid="${BASH_REMATCH[1]}"
+  elif [[ "$clean_line" == *"|"* ]]; then
+    local lhs rhs rhs_first
+    lhs="${clean_line%%|*}"
+    rhs="${clean_line#*|}"
+    rhs_first=$(printf '%s' "$rhs" | awk '{print $1}')
+    if [[ "$rhs_first" =~ ^(%[0-9]+|terminal_[0-9]+|surface:[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]+:p[a-zA-Z0-9_-]+)$ ]]; then
+      pid="$rhs_first"
+    else
+      pid=$(printf '%s' "$rhs" | grep -oE "(%[0-9]+|terminal_[0-9]+|surface:[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]+:p[a-zA-Z0-9_-]+)" | head -n 1)
+    fi
+    if [ -z "$pid" ]; then
+      pid=$(printf '%s' "$lhs" | grep -oE "(%[0-9]+|terminal_[0-9]+|surface:[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]+:p[a-zA-Z0-9_-]+)" | head -n 1)
+    fi
   else
     pid=$(printf '%s' "$clean_line" | grep -oE "(%[0-9]+|terminal_[0-9]+|surface:[a-zA-Z0-9_-]+|[a-zA-Z0-9_-]+:p[a-zA-Z0-9_-]+)" | head -n 1)
-  fi
-  if [ -z "$pid" ]; then
-    pid=$(printf '%s' "$clean_line" | awk -F'|' '{print $2}' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | awk '{print $1}')
   fi
   if [ -z "$pid" ]; then
     pid=$(printf '%s' "$clean_line" | awk -F'|' '{print $1}' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//;s/^Surface[[:space:]]*//')
@@ -1487,7 +1556,7 @@ format_pane_choose_options() {
 get_pane_preview_window() {
   local cols=""
   if [ -r /dev/tty ]; then
-    cols=$(stty size </dev/tty 2>/dev/null | awk '{print $2}')
+    cols=$({ stty size </dev/tty; } 2>/dev/null | awk '{print $2}')
   fi
   if [ -z "$cols" ] && [ -n "${COLUMNS:-}" ]; then
     cols="$COLUMNS"
@@ -1543,6 +1612,315 @@ choose_pane_logs() {
   fi
 }
 
+# Prompt user to pick multiple panes (with live log preview) and aggregate their cleaned logs or error excerpts
+choose_multi_pane_logs() {
+  local mode="$1"
+  local lines="${2:-100}"
+  local header="$3"
+
+  local pane_options
+  pane_options=$(mux_list_panes)
+  if [ -z "$pane_options" ]; then
+    echo "No other panes found." >&2
+    printf '%s' "No other panes"
+    return 0
+  fi
+
+  local formatted_options preview_win selected_panes_lines
+  formatted_options=$(format_pane_choose_options "$pane_options" "$TARGET_PANE_ID")
+  preview_win=$(get_pane_preview_window)
+  selected_panes_lines=$(printf '%s\n' "$formatted_options" | fzf \
+    --layout=reverse \
+    -m \
+    --header="$header" \
+    --preview="bash \"$SCRIPT_PATH\" --preview-pane {}" \
+    --preview-window="$preview_win")
+
+  if [ -z "$selected_panes_lines" ]; then
+    echo "Cancelled pane selection." >&2
+    return 1
+  fi
+
+  local out=""
+  local line clean_line pid raw_logs cleaned_logs body section
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    clean_line="${line% \[current\]}"
+    pid=$(extract_pane_id_from_line "$line")
+    [ -z "$pid" ] && continue
+    raw_logs=$(mux_read_pane_logs "$pid" "$lines")
+    cleaned_logs=$(printf '%s' "$raw_logs" | clean_pane_logs)
+    if [ "$mode" == "errors" ]; then
+      body=$(extract_error_logs "$cleaned_logs" "No errors found in the last ${lines} lines of pane ${pid}.")
+    else
+      body="${cleaned_logs:-(No pane output)}"
+    fi
+    section="=== Pane: ${pid} (${clean_line}) ==="$'\n'"${body}"
+    if [ -n "$out" ]; then
+      out="${out}"$'\n\n'"${section}"
+    else
+      out="${section}"
+    fi
+  done <<< "$selected_panes_lines"
+
+  printf '%s' "$out"
+}
+
+# Prompt user to pick a destination pane for inter-agent handoff (returns pane ID)
+choose_target_pane() {
+  local header="${1:-Select destination pane for handoff:}"
+  local pane_options
+  pane_options=$(mux_list_panes)
+  if [ -z "$pane_options" ]; then
+    echo "No other panes found." >&2
+    return 1
+  fi
+
+  local formatted_options preview_win selected_pane_line
+  formatted_options=$(format_pane_choose_options "$pane_options" "$TARGET_PANE_ID")
+  preview_win=$(get_pane_preview_window)
+  selected_pane_line=$(printf '%s\n' "$formatted_options" | fzf \
+    --layout=reverse \
+    --header="$header" \
+    --preview="bash \"$SCRIPT_PATH\" --preview-pane {}" \
+    --preview-window="$preview_win")
+
+  if [ -z "$selected_pane_line" ]; then
+    echo "Cancelled target pane selection." >&2
+    return 1
+  fi
+
+  local dest_pid
+  dest_pid=$(extract_pane_id_from_line "$selected_pane_line")
+  if [ -z "$dest_pid" ]; then
+    echo "Could not resolve destination pane ID." >&2
+    return 1
+  fi
+  printf '%s' "$dest_pid"
+}
+
+# Format `git worktree list --porcelain` entries as tab-delimited fzf options: "marker[label] path<TAB>path"
+# Optional arg: "--no-bare" omits bare repository entries.
+format_git_worktree_options() {
+  local skip_bare="0"
+  if [ "${1:-}" = "--no-bare" ]; then
+    skip_bare="1"
+  fi
+
+  local porcelain_out
+  porcelain_out=$(safe_git worktree list --porcelain 2>/dev/null)
+  if [ -z "$porcelain_out" ]; then
+    return 1
+  fi
+
+  local current_wt=""
+  current_wt=$(safe_git rev-parse --show-toplevel 2>/dev/null)
+  if [ -n "$current_wt" ] && [ -d "$current_wt" ]; then
+    current_wt=$(cd "$current_wt" 2>/dev/null && pwd -P)
+  fi
+
+  printf '%s\n' "$porcelain_out" | CUR_WT="$current_wt" SKIP_BARE="$skip_bare" awk '
+    BEGIN {
+      cur = ENVIRON["CUR_WT"]
+      skip_bare = ENVIRON["SKIP_BARE"]
+    }
+    function flush_entry() {
+      if (path == "") return
+      if (is_bare && skip_bare == "1") {
+        path = ""; head = ""; branch = ""; is_bare = 0; is_detached = 0
+        return
+      }
+      if (is_bare) {
+        label = "bare"
+      } else if (branch != "") {
+        sub(/^refs\/heads\//, "", branch)
+        label = branch
+      } else if (is_detached) {
+        label = "detached" (head != "" ? " @ " substr(head, 1, 7) : "")
+      } else {
+        label = "unknown"
+      }
+      marker = (cur != "" && path == cur) ? "* " : "  "
+      printf "%s[%s] %s\t%s\n", marker, label, path, path
+      path = ""; head = ""; branch = ""; is_bare = 0; is_detached = 0
+    }
+    /^worktree / { flush_entry(); path = substr($0, 10); next }
+    /^HEAD /     { head = substr($0, 6); next }
+    /^branch /   { branch = substr($0, 8); next }
+    /^bare$/     { is_bare = 1; next }
+    /^detached$/ { is_detached = 1; next }
+    /^[[:space:]]*$/ { flush_entry(); next }
+    END { flush_entry() }
+  '
+}
+
+# Collect diff and untracked file list for a single git worktree path
+collect_worktree_diff() {
+  local wt_path="$1"
+  if [ ! -d "$wt_path" ]; then
+    printf '=== Worktree: %s ===\n(directory missing)' "$wt_path"
+    return 0
+  fi
+  if [ "$(safe_git -C "$wt_path" rev-parse --is-bare-repository 2>/dev/null)" = "true" ]; then
+    printf '=== Worktree: [bare] %s ===\n(bare repository)' "$wt_path"
+    return 0
+  fi
+  if [ "$(safe_git -C "$wt_path" rev-parse --is-inside-work-tree 2>/dev/null)" != "true" ]; then
+    printf '=== Worktree: %s ===\n(not a git worktree)' "$wt_path"
+    return 0
+  fi
+
+  local branch_label
+  branch_label=$(safe_git -C "$wt_path" branch --show-current 2>/dev/null)
+  if [ -z "$branch_label" ]; then
+    local short_head
+    short_head=$(safe_git -C "$wt_path" rev-parse --short HEAD 2>/dev/null || true)
+    branch_label="${short_head:+detached @ ${short_head}}"
+    branch_label="${branch_label:-unknown}"
+  fi
+
+  local diff_out=""
+  if safe_git -C "$wt_path" rev-parse --verify HEAD &>/dev/null; then
+    diff_out=$(safe_git -C "$wt_path" diff HEAD 2>/dev/null)
+  else
+    local cached_d unstaged_d
+    cached_d=$(safe_git -C "$wt_path" diff --cached 2>/dev/null)
+    unstaged_d=$(safe_git -C "$wt_path" diff 2>/dev/null)
+    diff_out="$cached_d"
+    if [ -n "$unstaged_d" ]; then
+      diff_out="${diff_out:+${diff_out}$'\n'}${unstaged_d}"
+    fi
+  fi
+
+  local untracked
+  untracked=$(safe_git -C "$wt_path" ls-files --others --exclude-standard 2>/dev/null)
+
+  local section="=== Worktree: [${branch_label}] ${wt_path} ==="
+  if [ -n "$diff_out" ]; then
+    section="${section}"$'\n'"${diff_out}"
+  fi
+  if [ -n "$untracked" ]; then
+    section="${section}"$'\n'"--- Untracked files ---"$'\n'"${untracked}"
+  fi
+  if [ -z "$diff_out" ] && [ -z "$untracked" ]; then
+    section="${section}"$'\n'"(no working tree changes)"
+  fi
+  printf '%s' "$section"
+}
+
+# Collect a summary of all non-bare git worktrees (branch, status, recent commits)
+collect_git_worktrees_summary() {
+  local is_preview="$1"
+  local wt_options
+  wt_options=$(format_git_worktree_options --no-bare 2>/dev/null) || {
+    printf '%s' "Not inside a git repository or no worktrees found"
+    return 0
+  }
+  if [ -z "$wt_options" ]; then
+    printf '%s' "No non-bare git worktrees found"
+    return 0
+  fi
+
+  local out=""
+  local line display_part wt_path status_out log_out section
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    display_part=$(printf '%s' "$line" | awk -F'\t' '{print $1}' | sed 's/^[[:space:]]*//')
+    wt_path=$(printf '%s' "$line" | awk -F'\t' '{print $NF}')
+    if [ -d "$wt_path" ]; then
+      status_out=$(safe_git -C "$wt_path" status -sb 2>/dev/null)
+      log_out=$(safe_git -C "$wt_path" log -n 3 --oneline --decorate 2>/dev/null)
+      section="=== Worktree: ${display_part} ==="$'\n'"${status_out}"
+      if [ -n "$log_out" ]; then
+        section="${section}"$'\n'"Recent commits:"$'\n'"${log_out}"
+      fi
+    else
+      section="=== Worktree: ${display_part} ==="$'\n'"(directory missing)"
+    fi
+    if [ -n "$out" ]; then
+      out="${out}"$'\n\n'"${section}"
+    else
+      out="${section}"
+    fi
+  done <<< "$wt_options"
+
+  if [ -z "$out" ]; then
+    printf '%s' "No non-bare git worktrees found"
+    return 0
+  fi
+
+  if [ "$is_preview" == "true" ]; then
+    local line_count
+    line_count=$(printf '%s\n' "$out" | wc -l)
+    if [ "$line_count" -gt 25 ]; then
+      printf '%s\n...(truncated for preview)' "$(printf '%s\n' "$out" | head -n 25)"
+      return 0
+    fi
+  fi
+
+  printf '%s' "$out"
+}
+
+# Collect structured inter-agent handoff context (workspace, git state, recent commits, diff stat, originating pane logs)
+collect_handoff_context() {
+  local is_preview="$1"
+  local cur_cwd
+  cur_cwd=$(pwd -P 2>/dev/null || echo "$PWD")
+
+  local out="=== Handoff Context ==="$'\n'"Workspace: ${cur_cwd}"
+  if [ -n "$TARGET_PANE_ID" ] && [ "$TARGET_PANE_ID" != "current" ]; then
+    out="${out}"$'\n'"Source Pane: ${TARGET_PANE_ID}"
+  fi
+
+  if safe_git rev-parse --is-inside-work-tree &>/dev/null; then
+    local cur_branch status_short recent_log diff_stat staged_stat
+    cur_branch=$(safe_git branch --show-current 2>/dev/null)
+    if [ -z "$cur_branch" ]; then
+      local short_head
+      short_head=$(safe_git rev-parse --short HEAD 2>/dev/null || true)
+      cur_branch="${short_head:+detached @ ${short_head}}"
+      cur_branch="${cur_branch:-detached}"
+    fi
+    out="${out}"$'\n'"Branch: ${cur_branch}"
+
+    status_short=$(safe_git status -s 2>/dev/null)
+    if [ -n "$status_short" ]; then
+      out="${out}"$'\n\n'"--- Git Status ---"$'\n'"${status_short}"
+    fi
+
+    recent_log=$(safe_git log -n 5 --oneline 2>/dev/null)
+    if [ -n "$recent_log" ]; then
+      out="${out}"$'\n\n'"--- Recent Commits ---"$'\n'"${recent_log}"
+    fi
+
+    diff_stat=$(safe_git diff --stat 2>/dev/null)
+    staged_stat=$(safe_git diff --cached --stat 2>/dev/null)
+    if [ -n "$staged_stat" ] || [ -n "$diff_stat" ]; then
+      out="${out}"$'\n\n'"--- Diff Stat ---"
+      [ -n "$staged_stat" ] && out="${out}"$'\n'"(staged)"$'\n'"${staged_stat}"
+      [ -n "$diff_stat" ] && out="${out}"$'\n'"(unstaged)"$'\n'"${diff_stat}"
+    fi
+  fi
+
+  if [ "$is_preview" == "true" ]; then
+    out="${out}"$'\n\n'"--- Source Pane Logs ---"$'\n'"[Originating pane logs (last 30 lines)]"
+    local line_count
+    line_count=$(printf '%s\n' "$out" | wc -l)
+    if [ "$line_count" -gt 25 ]; then
+      printf '%s\n...(truncated for preview)' "$(printf '%s\n' "$out" | head -n 25)"
+      return 0
+    fi
+  else
+    local src_logs
+    src_logs=$(mux_read_pane_logs "$TARGET_PANE_ID" 30 | clean_pane_logs)
+    if [ -n "$src_logs" ]; then
+      out="${out}"$'\n\n'"--- Source Pane Logs (last 30 lines) ---"$'\n'"${src_logs}"
+    fi
+  fi
+
+  printf '%s' "$out"
+}
+
 # Resolve all placeholders using non-recursive sentinel substitution
 resolve_placeholders() {
   local prompt="$1"
@@ -1586,6 +1964,62 @@ resolve_placeholders() {
     tokens+=("$tok")
     values+=("$user_val")
   done
+
+  # 1.5. {{pane:target}} (resolve destination pane early, before interactive {{input}}, so cancellation never discards typed input)
+  if [[ "$prompt" == *"{{pane:target}}"* ]]; then
+    if [ "$is_preview" != "true" ] && [[ "$prompt" == *"{{panes:choose}}"* ]]; then
+      echo "Error: {{pane:target}} and {{panes:choose}} cannot be combined in the same template." >&2
+      exit 0
+    fi
+    local tok_nl="__${nonce}_PANETARGET_NL__"
+    local tok_inline="__${nonce}_PANETARGET__"
+    local has_nl=0 has_inline=0
+    while [[ "$prompt" == "{{pane:target}}"$'\n'* ]]; do
+      prompt="${tok_nl}${prompt#"{{pane:target}}"$'\n'}"
+      has_nl=1
+    done
+    while [[ "$prompt" == *"${tok_nl}{{pane:target}}"$'\n'* ]]; do
+      prompt=$(safe_replace "$prompt" "${tok_nl}{{pane:target}}"$'\n' "${tok_nl}${tok_nl}")
+      has_nl=1
+    done
+    while [[ "$prompt" == *$'\n'"{{pane:target}}"$'\n'* ]]; do
+      prompt=$(safe_replace "$prompt" $'\n'"{{pane:target}}"$'\n' $'\n'"${tok_nl}")
+      has_nl=1
+      while [[ "$prompt" == *"${tok_nl}{{pane:target}}"$'\n'* ]]; do
+        prompt=$(safe_replace "$prompt" "${tok_nl}{{pane:target}}"$'\n' "${tok_nl}${tok_nl}")
+      done
+    done
+    if [[ "$prompt" == *"{{pane:target}}"* ]]; then
+      prompt=$(safe_replace "$prompt" "{{pane:target}}" "$tok_inline")
+      has_inline=1
+    fi
+    if [ "$is_preview" == "true" ]; then
+      if [ "$has_nl" -eq 1 ]; then
+        tokens+=("$tok_nl")
+        values+=("[Destination pane: choose on confirm]"$'\n')
+      fi
+      if [ "$has_inline" -eq 1 ]; then
+        tokens+=("$tok_inline")
+        values+=("[Destination pane: choose on confirm]")
+      fi
+    else
+      local dest_pid
+      dest_pid=$(choose_target_pane "Select destination pane for handoff:") || exit 0
+      if [ -z "$dest_pid" ]; then
+        echo "Could not resolve destination pane ID." >&2
+        exit 0
+      fi
+      TARGET_PANES=("$dest_pid")
+      if [ "$has_nl" -eq 1 ]; then
+        tokens+=("$tok_nl")
+        values+=("")
+      fi
+      if [ "$has_inline" -eq 1 ]; then
+        tokens+=("$tok_inline")
+        values+=("")
+      fi
+    fi
+  fi
 
   # 2. {{input}}
   if [[ "$prompt" == *"{{input}}"* ]]; then
@@ -1788,6 +2222,96 @@ resolve_placeholders() {
     values+=("$changed_file_val")
   fi
 
+  if [[ "$prompt" == *"{{git_worktrees:summary}}"* ]]; then
+    local tok="__${nonce}_GITWORKTREESSUMMARY__"
+    prompt=$(safe_replace "$prompt" "{{git_worktrees:summary}}" "$tok")
+    local wt_summary_val
+    wt_summary_val=$(collect_git_worktrees_summary "$is_preview")
+    tokens+=("$tok")
+    values+=("$wt_summary_val")
+  fi
+
+  if [[ "$prompt" == *"{{git_worktrees:diff}}"* ]]; then
+    local tok="__${nonce}_GITWORKTREESDIFF__"
+    prompt=$(safe_replace "$prompt" "{{git_worktrees:diff}}" "$tok")
+    local wts_diff_val=""
+    if [ "$is_preview" == "true" ]; then
+      wts_diff_val="[Aggregated diffs from selected git worktrees]"
+    else
+      local wt_options
+      wt_options=$(format_git_worktree_options --no-bare 2>/dev/null) || wt_options=""
+      if [ -z "$wt_options" ]; then
+        echo "Not inside a git repository or no worktrees found." >&2
+        exit 0
+      fi
+      local preview_cmd selected_wt_lines
+      # fzf preview evaluates $1 in a subshell
+      # shellcheck disable=SC2016
+      preview_cmd='bash -c '\''if [ -d "$1" ]; then git --no-pager -C "$1" status -sb 2>/dev/null || echo "(bare repository)"; echo "---"; if git --no-pager -C "$1" rev-parse --verify HEAD >/dev/null 2>&1; then git --no-pager -C "$1" diff --stat HEAD 2>/dev/null; else git --no-pager -C "$1" diff --cached --stat 2>/dev/null; git --no-pager -C "$1" diff --stat 2>/dev/null; fi; else echo "(directory missing)"; fi'\'' _ {2}'
+      selected_wt_lines=$(printf '%s\n' "$wt_options" | fzf \
+        --layout=reverse \
+        -m \
+        --delimiter=$'\t' \
+        --with-nth=1 \
+        --header="Select git worktrees to aggregate diffs (Tab to multi-select, Enter to confirm):" \
+        --preview="$preview_cmd" \
+        --preview-window=right:50%:wrap)
+      if [ -z "$selected_wt_lines" ]; then
+        echo "Cancelled git worktree selection." >&2
+        exit 0
+      fi
+      local wt_line wt_p wt_sec
+      while IFS= read -r wt_line; do
+        [ -z "$wt_line" ] && continue
+        wt_p=$(printf '%s' "$wt_line" | awk -F'\t' '{print $NF}')
+        wt_sec=$(collect_worktree_diff "$wt_p")
+        if [ -n "$wts_diff_val" ]; then
+          wts_diff_val="${wts_diff_val}"$'\n\n'"${wt_sec}"
+        else
+          wts_diff_val="${wt_sec}"
+        fi
+      done <<< "$selected_wt_lines"
+    fi
+    tokens+=("$tok")
+    values+=("$wts_diff_val")
+  fi
+
+  if [[ "$prompt" == *"{{git_worktree:diff}}"* ]]; then
+    local tok="__${nonce}_GITWORKTREEDIFF__"
+    prompt=$(safe_replace "$prompt" "{{git_worktree:diff}}" "$tok")
+    local wt_diff_val=""
+    if [ "$is_preview" == "true" ]; then
+      wt_diff_val="[Diff of selected git worktree]"
+    else
+      local wt_options
+      wt_options=$(format_git_worktree_options --no-bare 2>/dev/null) || wt_options=""
+      if [ -z "$wt_options" ]; then
+        echo "Not inside a git repository or no worktrees found." >&2
+        exit 0
+      fi
+      local preview_cmd selected_wt_line
+      # fzf preview evaluates $1 in a subshell
+      # shellcheck disable=SC2016
+      preview_cmd='bash -c '\''if [ -d "$1" ]; then git --no-pager -C "$1" status -sb 2>/dev/null || echo "(bare repository)"; echo "---"; if git --no-pager -C "$1" rev-parse --verify HEAD >/dev/null 2>&1; then git --no-pager -C "$1" diff --stat HEAD 2>/dev/null; else git --no-pager -C "$1" diff --cached --stat 2>/dev/null; git --no-pager -C "$1" diff --stat 2>/dev/null; fi; else echo "(directory missing)"; fi'\'' _ {2}'
+      selected_wt_line=$(printf '%s\n' "$wt_options" | fzf \
+        --layout=reverse \
+        --delimiter=$'\t' \
+        --with-nth=1 \
+        --header="Select a git worktree to import diff from:" \
+        --preview="$preview_cmd" \
+        --preview-window=right:50%:wrap)
+      if [ -z "$selected_wt_line" ]; then
+        echo "Cancelled git worktree selection." >&2
+        exit 0
+      fi
+      local wt_p
+      wt_p=$(printf '%s' "$selected_wt_line" | awk -F'\t' '{print $NF}')
+      wt_diff_val=$(collect_worktree_diff "$wt_p")
+    fi
+    tokens+=("$tok")
+    values+=("$wt_diff_val")
+  fi
+
   if [[ "$prompt" == *"{{git_worktree}}"* ]]; then
     local tok="__${nonce}_GITWORKTREE__"
     prompt=$(safe_replace "$prompt" "{{git_worktree}}" "$tok")
@@ -1795,51 +2319,10 @@ resolve_placeholders() {
     if [ "$is_preview" == "true" ]; then
       wt_val="[Path of selected git worktree]"
     else
-      local porcelain_out
-      porcelain_out=$(safe_git worktree list --porcelain 2>/dev/null)
-      if [ -z "$porcelain_out" ]; then
-        echo "Not inside a git repository or no worktrees found." >&2
-        exit 0
-      fi
-
-      local current_wt=""
-      current_wt=$(safe_git rev-parse --show-toplevel 2>/dev/null)
-      if [ -n "$current_wt" ] && [ -d "$current_wt" ]; then
-        current_wt=$(cd "$current_wt" 2>/dev/null && pwd -P)
-      fi
-
       local wt_options
-      wt_options=$(printf '%s\n' "$porcelain_out" | CUR_WT="$current_wt" awk '
-        BEGIN {
-          cur = ENVIRON["CUR_WT"]
-        }
-        function flush_entry() {
-          if (path == "") return
-          if (is_bare) {
-            label = "bare"
-          } else if (branch != "") {
-            sub(/^refs\/heads\//, "", branch)
-            label = branch
-          } else if (is_detached) {
-            label = "detached" (head != "" ? " @ " substr(head, 1, 7) : "")
-          } else {
-            label = "unknown"
-          }
-          marker = (cur != "" && path == cur) ? "* " : "  "
-          printf "%s[%s] %s\t%s\n", marker, label, path, path
-          path = ""; head = ""; branch = ""; is_bare = 0; is_detached = 0
-        }
-        /^worktree / { flush_entry(); path = substr($0, 10); next }
-        /^HEAD /     { head = substr($0, 6); next }
-        /^branch /   { branch = substr($0, 8); next }
-        /^bare$/     { is_bare = 1; next }
-        /^detached$/ { is_detached = 1; next }
-        /^[[:space:]]*$/ { flush_entry(); next }
-        END { flush_entry() }
-      ')
-
+      wt_options=$(format_git_worktree_options 2>/dev/null) || wt_options=""
       if [ -z "$wt_options" ]; then
-        echo "No git worktrees found." >&2
+        echo "Not inside a git repository or no worktrees found." >&2
         exit 0
       fi
 
@@ -1969,7 +2452,51 @@ resolve_placeholders() {
     values+=("$cmd_val")
   fi
 
-  # 5. Cross-pane referencing & Broadcast target
+  # 5. Cross-pane referencing & Multi-pane aggregation
+  if [[ "$prompt" == *"{{panes:logs:errors}}"* ]]; then
+    local tok="__${nonce}_PANESLOGSERRORS__"
+    prompt=$(safe_replace "$prompt" "{{panes:logs:errors}}" "$tok")
+    local panes_err_val=""
+    if [ "$is_preview" == "true" ]; then
+      panes_err_val="[Aggregated error logs from selected panes]"
+    else
+      panes_err_val=$(choose_multi_pane_logs "errors" 100 "Select panes to aggregate errors from (Tab to multi-select, Enter to confirm):") || exit 0
+    fi
+    tokens+=("$tok")
+    values+=("$panes_err_val")
+  fi
+
+  local panes_logs_lines_matches
+  panes_logs_lines_matches=$(printf '%s' "$prompt" | grep -oE "\{\{panes:logs:lines=[0-9]+\}\}" | sort -u)
+  for pllm in $panes_logs_lines_matches; do
+    if [[ "$pllm" =~ \{\{panes:logs:lines=([0-9]+)\}\} ]]; then
+      local n_lines="${BASH_REMATCH[1]}"
+      local tok="__${nonce}_PANESLOGSLINES_${n_lines}__"
+      prompt=$(safe_replace "$prompt" "$pllm" "$tok")
+      local panes_lines_val=""
+      if [ "$is_preview" == "true" ]; then
+        panes_lines_val="[Aggregated logs from selected panes (last ${n_lines} lines)]"
+      else
+        panes_lines_val=$(choose_multi_pane_logs "logs" "$n_lines" "Select panes to aggregate logs from (last ${n_lines} lines; Tab to multi-select):") || exit 0
+      fi
+      tokens+=("$tok")
+      values+=("$panes_lines_val")
+    fi
+  done
+
+  if [[ "$prompt" == *"{{panes:logs}}"* ]]; then
+    local tok="__${nonce}_PANESLOGS__"
+    prompt=$(safe_replace "$prompt" "{{panes:logs}}" "$tok")
+    local panes_logs_val=""
+    if [ "$is_preview" == "true" ]; then
+      panes_logs_val="[Aggregated logs from selected panes]"
+    else
+      panes_logs_val=$(choose_multi_pane_logs "logs" 100 "Select panes to aggregate logs from (Tab to multi-select, Enter to confirm):") || exit 0
+    fi
+    tokens+=("$tok")
+    values+=("$panes_logs_val")
+  fi
+
   if [[ "$prompt" == *"{{panes:choose}}"* ]]; then
     local tok="__${nonce}_PANESCHOOSE__"
     prompt=$(safe_replace "$prompt" "{{panes:choose}}" "$tok")
@@ -2201,6 +2728,16 @@ resolve_placeholders() {
     ctx_val=$(collect_project_context "$is_preview")
     tokens+=("$tok")
     values+=("$ctx_val")
+  fi
+
+  # 10.6. {{handoff_context}} (structured inter-agent handoff snapshot)
+  if [[ "$prompt" == *"{{handoff_context}}"* ]]; then
+    local tok="__${nonce}_HANDOFFCONTEXT__"
+    prompt=$(safe_replace "$prompt" "{{handoff_context}}" "$tok")
+    local handoff_val
+    handoff_val=$(collect_handoff_context "$is_preview")
+    tokens+=("$tok")
+    values+=("$handoff_val")
   fi
 
   # 11. Final token replacement (single-pass non-recursive resolution)

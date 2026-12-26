@@ -54,6 +54,10 @@ if [[ "$args" == *"[Ctrl-R] History"* ]] || [[ "$args" == *"Select a prompt temp
     "cancel_changed_file") echo "Git Changed File Test" ; exit 0 ;;
     "hang_test")    echo "Hang Prevention Test" ; exit 0 ;;
     "selected_test") echo "Refactor Selected Code" ; exit 0 ;;
+    "handoff"|"cancel_handoff") echo "Handoff Test" ; exit 0 ;;
+    "multi_pane_logs"|"cancel_multi_pane") echo "Multi Pane Logs Test" ; exit 0 ;;
+    "worktree_diff"|"cancel_worktree_diff") echo "Worktree Diff Test" ; exit 0 ;;
+    "worktrees_diff"|"cancel_worktrees_diff") echo "Worktrees Diff Test" ; exit 0 ;;
     "delete_template"|"delete_agent_template")
       if [ ! -f "$MOCK_LOG_DIR/deleted_once.flag" ]; then
         touch "$MOCK_LOG_DIR/deleted_once.flag"
@@ -154,6 +158,46 @@ if [[ "$args" == *"Select a changed file:"* ]]; then
     exit 130
   fi
   pick_from_stdin "$MOCK_CHANGED_FILE_MATCH"
+  exit 0
+fi
+
+# Case 11: Destination pane selection for handoff
+if [[ "$args" == *"Select destination pane for handoff:"* ]]; then
+  if [ "$TEST_STAGE" == "cancel_handoff" ]; then
+    exit 130
+  fi
+  pick_from_stdin "$MOCK_TARGET_PANE_MATCH"
+  exit 0
+fi
+
+# Case 12: Multi-pane log aggregation selection
+if [[ "$args" == *"Select panes to aggregate"* ]]; then
+  if [ "$TEST_STAGE" == "cancel_multi_pane" ]; then
+    exit 130
+  fi
+  if [ -n "$MOCK_MULTI_PANES" ]; then
+    printf '%b\n' "$MOCK_MULTI_PANES"
+  else
+    printf '%s\n' "$stdin_data" | head -n 2
+  fi
+  exit 0
+fi
+
+# Case 13: Single git worktree diff selection
+if [[ "$args" == *"Select a git worktree to import diff from:"* ]]; then
+  if [ "$TEST_STAGE" == "cancel_worktree_diff" ]; then
+    exit 130
+  fi
+  pick_from_stdin "$MOCK_WORKTREE_MATCH"
+  exit 0
+fi
+
+# Case 14: Multi git worktree diff aggregation selection
+if [[ "$args" == *"Select git worktrees to aggregate diffs"* ]]; then
+  if [ "$TEST_STAGE" == "cancel_worktrees_diff" ]; then
+    exit 130
+  fi
+  printf '%s\n' "$stdin_data"
   exit 0
 fi
 

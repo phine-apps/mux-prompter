@@ -2047,6 +2047,590 @@ EOF
   [ "$output" = "Resolved from exported workspace CWD." ]
 }
 
+@test "M-01: Default templates include handoff-to-agent.md and aggregate-multi-pane.md with clean previews" {
+  TEMP_CONFIG_DIR="$TEST_TEMP_DIR/temp_config_m01"
+  export HERDR_PLUGIN_CONFIG_DIR="$TEMP_CONFIG_DIR"
+  export TEST_STAGE="cancel"
+  run bash "$PROMPTER_SCRIPT"
+  [ -f "$TEMP_CONFIG_DIR/templates/handoff-to-agent.md" ]
+  [ -f "$TEMP_CONFIG_DIR/templates/aggregate-multi-pane.md" ]
+
+  run bash "$PROMPTER_SCRIPT" --preview-only "Handoff to Another Agent" "$HERDR_PLUGIN_CONTEXT_JSON"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[Destination pane: choose on confirm]"* ]]
+  [[ "$output" == *"=== Handoff Context ==="* ]]
+
+  run bash "$PROMPTER_SCRIPT" --preview-only "Aggregate Multi-Pane & Worktree Status" "$HERDR_PLUGIN_CONTEXT_JSON"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"=== Worktree:"* ]]
+  [[ "$output" == *"[Aggregated logs from selected panes (last 50 lines)]"* ]]
+}
+
+@test "M-02: {{pane:target}} + {{handoff_context}} reads source pane logs, redirects injection to destination pane, and handles cancellation" {
+  cat << 'EOF' > "$MOCK_CONFIG_DIR/templates/handoff-test.md"
+# Handoff Test
+{{pane:target}}
+Take over task:
+{{handoff_context}}
+EOF
+
+  export TEST_STAGE="handoff"
+  export MOCK_TARGET_PANE_MATCH="w2:p3"
+  export MUX_BACKEND="herdr"
+  rm -f "$MOCK_LOG_DIR"/*.log
+
+  run bash "$PROMPTER_SCRIPT"
+  [ "$status" -eq 0 ]
+  # Verify prompt was injected into destination pane w2:p3 (not caller w2:p2)
+  [[ "$(cat "$MOCK_LOG_DIR/herdr_calls.log")" == *"pane send-text w2:p3 Take over task:"* ]]
+  [[ "$(cat "$MOCK_LOG_DIR/herdr_calls.log")" != *"pane send-text w2:p2"* ]]
+  # Verify source pane w2:p2 logs were captured into handoff context and {{pane:target}} was stripped cleanly
+  [[ "$(cat "$MOCK_LOG_DIR/herdr_calls.log")" == *"pane read w2:p2 --lines 30"* ]]
+  [[ "$output" == *"Source Pane: w2:p2"* ]]
+  [[ "$output" == *"database connection failed"* ]]
+  [[ "$output" != *"{{pane:target}}"* ]]
+
+  # Verify cancellation exits cleanly without injecting text
+  export TEST_STAGE="cancel_handoff"
+  rm -f "$MOCK_LOG_DIR"/*.log
+  run bash "$PROMPTER_SCRIPT"
+  [ "$status" -eq 0 ]
+  [ ! -f "$MOCK_LOG_DIR/herdr_calls.log" ] || [[ "$(cat "$MOCK_LOG_DIR/herdr_calls.log")" != *"pane send-text"* ]]
+}
+
+@test "M-03: {{panes:logs}}, {{panes:logs:lines=N}}, and {{panes:logs:errors}} aggregate multiple panes without overriding target pane" {
+  cat << 'EOF' > "$MOCK_CONFIG_DIR/templates/multi-pane-logs.md"
+# Multi Pane Logs Test
+Logs:
+{{panes:logs:lines=25}}
+EOF
+
+  export TEST_STAGE="multi_pane_logs"
+  export MOCK_MULTI_PANES='Tab 1 | w2:p1 (/a)\nTab 1 | w2:p3 (/c)'
+  export MUX_BACKEND="herdr"
+  rm -f "$MOCK_LOG_DIR"/*.log
+
+  run bash "$PROMPTER_SCRIPT"
+  [ "$status" -eq 0 ]
+  # Verify both panes were read with --lines 25 and formatted into labeled sections
+  [[ "$(cat "$MOCK_LOG_DIR/herdr_calls.log")" == *"pane read w2:p1 --lines 25"* ]]
+  [[ "$(cat "$MOCK_LOG_DIR/herdr_calls.log")" == *"pane read w2:p3 --lines 25"* ]]
+  [[ "$output" == *"=== Pane: w2:p1"* ]]
+  [[ "$output" == *"=== Pane: w2:p3"* ]]
+  # Verify output was injected ONLY into caller pane w2:p2 (not broadcast to w2:p1 or w2:p3)
+  [[ "$(cat "$MOCK_LOG_DIR/herdr_calls.log")" == *"pane send-text w2:p2 Logs:"* ]]
+  [[ "$(cat "$MOCK_LOG_DIR/herdr_calls.log")" != *"pane send-text w2:p1"* ]]
+  [[ "$(cat "$MOCK_LOG_DIR/herdr_calls.log")" != *"pane send-text w2:p3"* ]]
+
+  # Test {{panes:logs:errors}} preview and execution
+  run bash -c "
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    TARGET_PANE_ID='w2:p2'
+    resolve_placeholders 'Err:\n{{panes:logs:errors}}' 'true'
+    echo \"PREVIEW:\$RESOLVED_PROMPT\"
+    resolve_placeholders 'Err:\n{{panes:logs:errors}}' 'false'
+    echo \"EXEC:\$RESOLVED_PROMPT\"
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"PREVIEW:"*"[Aggregated error logs from selected panes]"* ]]
+  [[ "$output" == *"EXEC:"*"=== Pane: w2:p1"* ]]
+  [[ "$output" == *"database connection failed"* ]]
+
+  # Verify cancellation exits cleanly without injecting
+  export TEST_STAGE="cancel_multi_pane"
+  rm -f "$MOCK_LOG_DIR"/*.log
+  run bash "$PROMPTER_SCRIPT"
+  [ "$status" -eq 0 ]
+  [ ! -f "$MOCK_LOG_DIR/herdr_calls.log" ] || [[ "$(cat "$MOCK_LOG_DIR/herdr_calls.log")" != *"pane send-text"* ]]
+}
+
+@test "M-04: {{git_worktrees:summary}} aggregates branch, status, and commits across all worktrees" {
+  cat << 'EOF' > "$MOCK_CONFIG_DIR/templates/wt-summary.md"
+# Worktrees Summary Test
+{{git_worktrees:summary}}
+EOF
+
+  cd "$MOCK_GIT_DIR" || exit 1
+  local wt_dir="$TEST_TEMP_DIR/wt_summary_feat"
+  git worktree add -q -b feat/summary-test "$wt_dir"
+  echo "wt change" > "$wt_dir/new_wt_file.txt"
+
+  run bash "$PROMPTER_SCRIPT" --preview-only "Worktrees Summary Test" "$HERDR_PLUGIN_CONTEXT_JSON"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"=== Worktree:"* ]]
+  [[ "$output" == *"[feat/summary-test]"* ]]
+  [[ "$output" == *"new_wt_file.txt"* ]]
+  [[ "$output" == *"initial commit"* ]]
+
+  # Non-git directory fallback
+  NON_GIT_DIR="$TEST_TEMP_DIR/non_git_wt_summary"
+  mkdir -p "$NON_GIT_DIR"
+  NON_GIT_CONTEXT="{\"focused_pane_id\": \"w2:p2\", \"workspace_cwd\": \"$NON_GIT_DIR\"}"
+  GIT_CEILING_DIRECTORIES="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
+  export GIT_CEILING_DIRECTORIES
+  run bash "$PROMPTER_SCRIPT" --preview-only "Worktrees Summary Test" "$NON_GIT_CONTEXT"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Not inside a git repository or no worktrees found" ]
+}
+
+@test "M-05: {{git_worktree:diff}} and {{git_worktrees:diff}} collect diffs across selected worktrees and cancel safely" {
+  cat << 'EOF' > "$MOCK_CONFIG_DIR/templates/wt-diff.md"
+# Worktree Diff Test
+{{git_worktree:diff}}
+EOF
+  cat << 'EOF' > "$MOCK_CONFIG_DIR/templates/wts-diff.md"
+# Worktrees Diff Test
+{{git_worktrees:diff}}
+EOF
+
+  cd "$MOCK_GIT_DIR" || exit 1
+  local wt_dir="$TEST_TEMP_DIR/wt_diff_feat"
+  git worktree add -q -b feat/diff-test "$wt_dir"
+  echo "modified in worktree" >> "$wt_dir/dummy_git_file.txt"
+  echo "untracked in wt" > "$wt_dir/wt_untracked.txt"
+
+  # 1. Previews
+  run bash "$PROMPTER_SCRIPT" --preview-only "Worktree Diff Test" "$HERDR_PLUGIN_CONTEXT_JSON"
+  [ "$status" -eq 0 ]
+  [ "$output" = "[Diff of selected git worktree]" ]
+
+  run bash "$PROMPTER_SCRIPT" --preview-only "Worktrees Diff Test" "$HERDR_PLUGIN_CONTEXT_JSON"
+  [ "$status" -eq 0 ]
+  [ "$output" = "[Aggregated diffs from selected git worktrees]" ]
+
+  # 2. Single worktree diff execution
+  export TEST_STAGE="worktree_diff"
+  export MOCK_WORKTREE_MATCH="\[feat/diff-test\]"
+  export MUX_BACKEND="herdr"
+  run bash "$PROMPTER_SCRIPT"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"=== Worktree: [feat/diff-test]"* ]]
+  [[ "$output" == *"+modified in worktree"* ]]
+  [[ "$output" == *"wt_untracked.txt"* ]]
+
+  # 3. Multi-worktree diff aggregation execution
+  export TEST_STAGE="worktrees_diff"
+  run bash "$PROMPTER_SCRIPT"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"=== Worktree: [feat/diff-test]"* ]]
+  [[ "$output" == *"+modified in worktree"* ]]
+  [[ "$output" == *"dummy_staged_file.txt"* ]]
+
+  # 4. Cancellation exits cleanly without injecting
+  export TEST_STAGE="cancel_worktrees_diff"
+  rm -f "$MOCK_LOG_DIR"/*.log
+  run bash "$PROMPTER_SCRIPT"
+  [ "$status" -eq 0 ]
+  [ ! -f "$MOCK_LOG_DIR/herdr_calls.log" ] || [[ "$(cat "$MOCK_LOG_DIR/herdr_calls.log")" != *"pane send-text"* ]]
+}
+
+@test "M-06: {{pane:target}} handles inline & mixed occurrences, runs before {{input}}, and aborts on empty pane ID" {
+  cat << 'EOF' > "$MOCK_CONFIG_DIR/templates/handoff-inline.md"
+# Handoff Inline
+Send to {{pane:target}} now
+EOF
+  cat << 'EOF' > "$MOCK_CONFIG_DIR/templates/handoff-mixed.md"
+# Handoff Mixed
+{{pane:target}}
+Body line
+Footer {{pane:target}}
+EOF
+
+  # 1. Inline preview must NOT inject a stray newline
+  run bash "$PROMPTER_SCRIPT" --preview-only "Handoff Inline" "$HERDR_PLUGIN_CONTEXT_JSON"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Send to [Destination pane: choose on confirm] now" ]
+
+  # 2. Mixed occurrences (with newline AND inline) must all be stripped in execution
+  run bash -c "
+    export MUX_BACKEND='herdr'
+    export MOCK_TARGET_PANE_MATCH='w2:p3'
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    TARGET_PANE_ID='w2:p2'
+    TARGET_PANES=('w2:p2')
+    resolve_placeholders \$'{{pane:target}}\nBody line\nFooter {{pane:target}}' 'false'
+    printf 'TARGET:%s\nPROMPT:%s\n' \"\${TARGET_PANES[0]}\" \"\$RESOLVED_PROMPT\"
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"TARGET:w2:p3"* ]]
+  [[ "$output" == *"PROMPT:Body line"* ]]
+  [[ "$output" == *"Footer "* ]]
+  [[ "$output" != *"{{pane:target}}"* ]]
+
+  # 3. {{pane:target}} runs BEFORE {{input}} so cancelling pane selection never waits on stdin/input
+  run bash -c "
+    export MUX_BACKEND='herdr'
+    export TEST_STAGE='cancel_handoff'
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    TARGET_PANE_ID='w2:p2'
+    TARGET_PANES=('w2:p2')
+    resolve_placeholders \$'{{pane:target}}\nInstructions: {{input}}' 'false' < /dev/null
+    echo 'SHOULD_NOT_REACH'
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"SHOULD_NOT_REACH"* ]]
+
+  # 4. Empty resolved pane ID must abort instead of silently falling back to caller pane
+  run bash -c "
+    export MUX_BACKEND='herdr'
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    TARGET_PANE_ID='w2:p2'
+    TARGET_PANES=('w2:p2')
+    extract_pane_id_from_line() { printf ''; }
+    resolve_placeholders \$'{{pane:target}}\nBody' 'false'
+    echo \"FALLBACK:\${TARGET_PANES[0]}\"
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" != *"FALLBACK:"* ]]
+}
+
+@test "M-07: {{handoff_context}} handles detached HEAD, non-git dirs, and blocks recursive placeholder injection from pane logs" {
+  # 1. Detached HEAD shows 'detached @ <sha>' instead of blank Branch:
+  cd "$MOCK_GIT_DIR" || exit 1
+  local det_sha
+  det_sha=$(git rev-parse --short HEAD)
+  git checkout -q --detach HEAD
+
+  run bash -c "
+    cd '$MOCK_GIT_DIR' || exit 1
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    TARGET_PANE_ID='w2:p2'
+    collect_handoff_context 'true'
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Branch: detached @ ${det_sha}"* ]]
+
+  # 2. Non-git directory omits Git sections cleanly while preserving workspace & pane logs
+  NON_GIT_DIR="$TEST_TEMP_DIR/non_git_handoff"
+  mkdir -p "$NON_GIT_DIR"
+  GIT_CEILING_DIRECTORIES="$(cd "$BATS_TEST_DIRNAME/.." && pwd)"
+  export GIT_CEILING_DIRECTORIES
+  run bash -c "
+    cd '$NON_GIT_DIR' || exit 1
+    eval \"\$(sed '/^# --- Handle Option List Modes/,\$d' '$PROMPTER_SCRIPT')\"
+    TARGET_PANE_ID='w2:p2'
+    collect_handoff_context 'false'
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Workspace: "*"non_git_handoff"* ]]
+  [[ "$output" == *"Source Pane: w2:p2"* ]]
+  [[ "$output" != *"Branch:"* ]]
+  [[ "$output" == *"database connection failed"* ]]
+
+  # 3. Placeholder syntax inside source pane logs must NOT be recursively expanded
+  run bash -c "
+    cd '$MOCK_GIT_DIR' || exit 1
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    TARGET_PANE_ID='w2:p2'
+    SELECTED_TEXT='SHOULD_NOT_EXPAND_SELECTED'
+    mux_read_pane_logs() { echo 'log line with {{selected}} and {{input}} literal'; }
+    resolve_placeholders 'Ctx: {{handoff_context}}' 'false'
+    printf '%s\n' \"\$RESOLVED_PROMPT\"
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"log line with {{selected}} and {{input}} literal"* ]]
+  [[ "$output" != *"SHOULD_NOT_EXPAND_SELECTED"* ]]
+}
+
+@test "M-08: Worktree edge cases - [bare] in path is not falsely skipped, bare repos excluded from diff, missing worktree handled" {
+  cd "$MOCK_GIT_DIR" || exit 1
+  # 1. Non-bare worktree whose directory path literally contains '[bare]'
+  local tricky_wt="$TEST_TEMP_DIR/wt_with_[bare]_in_name"
+  git worktree add -q -b feat/tricky-bare "$tricky_wt"
+
+  # 2. Prunable/missing worktree directory
+  local missing_wt="$TEST_TEMP_DIR/wt_deleted_dir"
+  git worktree add -q -b feat/missing-dir "$missing_wt"
+  rm -rf "$missing_wt"
+
+  run bash -c "
+    cd '$MOCK_GIT_DIR' || exit 1
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    collect_git_worktrees_summary 'false'
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[feat/tricky-bare]"* ]]
+  [[ "$output" == *"[feat/missing-dir]"* ]]
+  [[ "$output" == *"(directory missing)"* ]]
+
+  # 3. Bare repository with linked worktree: format_git_worktree_options --no-bare omits [bare]
+  local bare_repo="$TEST_TEMP_DIR/adv_bare.git"
+  git clone -q --bare "$MOCK_GIT_DIR" "$bare_repo"
+  local bare_wt="$TEST_TEMP_DIR/adv_bare_wt"
+  git -C "$bare_repo" worktree add -q -b feat/bare-linked "$bare_wt"
+
+  run bash -c "
+    cd '$bare_repo' || exit 1
+    eval \"\$(sed '/^# --- Handle Option List Modes/,\$d' '$PROMPTER_SCRIPT')\"
+    format_git_worktree_options --no-bare
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"[feat/bare-linked]"* ]]
+  [[ "$output" != *"[bare]"* ]]
+}
+
+@test "M-09: collect_worktree_diff captures staged changes on unborn branch and guards bare repository paths" {
+  # 1. Unborn branch (fresh git init, staged file, no commits yet)
+  local unborn_repo="$TEST_TEMP_DIR/unborn_repo"
+  mkdir -p "$unborn_repo"
+  git -C "$unborn_repo" init -q
+  echo "staged unborn line" > "$unborn_repo/new_staged.txt"
+  git -C "$unborn_repo" add new_staged.txt
+
+  run bash -c "
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    collect_worktree_diff '$unborn_repo'
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"+staged unborn line"* ]]
+
+  # 2. Direct call on bare repo path reports (bare repository) cleanly
+  local bare_repo="$TEST_TEMP_DIR/direct_bare.git"
+  git clone -q --bare "$MOCK_GIT_DIR" "$bare_repo"
+  run bash -c "
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    collect_worktree_diff '$bare_repo'
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"=== Worktree: [bare]"* ]]
+  [[ "$output" == *"(bare repository)"* ]]
+}
+
+@test "M-10: Cross-backend handoff (zellij & tmux) and non-recursive placeholder safety in {{git_worktrees:diff}}" {
+  # 1. Zellij handoff redirects paste to terminal_1 without touching caller terminal_0
+  unset HERDR_PLUGIN_CONTEXT_JSON
+  export ZELLIJ="0"
+  export ZELLIJ_SESSION_NAME="handoff-session"
+  export ZELLIJ_PANE_ID="5"
+  export MOCK_TARGET_PANE_MATCH="terminal_1"
+  rm -f "$MOCK_LOG_DIR"/*.log
+
+  run bash -c "
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    TARGET_PANE_ID='terminal_0'
+    TARGET_PANES=('terminal_0')
+    resolve_placeholders \$'{{pane:target}}\nHandoff to zellij pane' 'false'
+    for pid in \"\${TARGET_PANES[@]}\"; do
+      mux_send_text \"\$pid\" \"\$RESOLVED_PROMPT\"
+    done
+  "
+  [ "$status" -eq 0 ]
+  grep -q -- "action paste --pane-id terminal_1 -- Handoff to zellij pane" "$MOCK_LOG_DIR/zellij_calls.log"
+  [[ "$(cat "$MOCK_LOG_DIR/zellij_calls.log")" != *"action paste --pane-id terminal_0"* ]]
+
+  # 2. tmux handoff redirects send-keys to %1 without touching caller %0
+  unset ZELLIJ ZELLIJ_SESSION_NAME ZELLIJ_PANE_ID
+  export MUX_BACKEND="tmux"
+  export TMUX="/tmp/tmux-1000/default,1234,0"
+  export TMUX_PANE="%0"
+  export MOCK_TARGET_PANE_MATCH="%1"
+  rm -f "$MOCK_LOG_DIR"/*.log
+
+  run bash -c "
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    TARGET_PANE_ID='%0'
+    TARGET_PANES=('%0')
+    resolve_placeholders \$'{{pane:target}}\nHandoff to tmux pane' 'false'
+    for pid in \"\${TARGET_PANES[@]}\"; do
+      mux_send_text \"\$pid\" \"\$RESOLVED_PROMPT\"
+    done
+  "
+  [ "$status" -eq 0 ]
+  grep -q -- "send-keys -t %1 -l -- Handoff to tmux pane" "$MOCK_LOG_DIR/tmux_calls.log"
+  [[ "$(cat "$MOCK_LOG_DIR/tmux_calls.log")" != *"send-keys -t %0"* ]]
+
+  # 3. Non-recursive placeholder safety in {{git_worktrees:diff}}
+  cd "$MOCK_GIT_DIR" || exit 1
+  echo 'payload = "{{selected}} {{pane:target}}"' >> dummy_git_file.txt
+  run bash -c "
+    cd '$MOCK_GIT_DIR' || exit 1
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    SELECTED_TEXT='INJECTED_SECRET'
+    resolve_placeholders 'Diffs: {{git_worktrees:diff}}' 'false'
+    printf '%s\n' \"\$RESOLVED_PROMPT\"
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'payload = "{{selected}} {{pane:target}}"'* ]]
+  [[ "$output" != *"INJECTED_SECRET"* ]]
+}
+
+@test "M-11: safe_replace handles >1.1MB payload without E2BIG (python3 and awk fallback)" {
+  local tmp_payload
+  tmp_payload=$(mktemp)
+  python3 -c 'import sys; sys.stdout.write("A" * 1200000 + "\n")' > "$tmp_payload"
+
+  # 1. python3 path
+  run bash -c "
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    payload=\$(cat '$tmp_payload'; printf 'x')
+    payload=\${payload%x}
+    res=\$(safe_replace 'HEAD {{val}} TAIL' '{{val}}' \"\$payload\")
+    printf '%s' \"\${#res}\"
+  "
+  [ "$status" -eq 0 ]
+  [ "$output" = "1200011" ]
+
+  # 2. awk fallback path (hide python3 via command wrapper)
+  run bash -c "
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    command() {
+      if [ \"\$1\" = '-v' ] && [ \"\$2\" = 'python3' ]; then
+        return 1
+      fi
+      builtin command \"\$@\"
+    }
+    payload=\$(cat '$tmp_payload'; printf 'x')
+    payload=\${payload%x}
+    res=\$(safe_replace 'HEAD {{val}} TAIL' '{{val}}' \"\$payload\")
+    printf '%s' \"\${#res}\"
+  "
+  rm -f "$tmp_payload"
+  [ "$status" -eq 0 ]
+  [ "$output" = "1200011" ]
+}
+
+@test "M-12: extract_pane_id_from_line ignores tab-name false matches before pipe" {
+  run bash -c "
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    printf '%s\n' \"\$(extract_pane_id_from_line 'Tab app:prod | w2:p3 (/repo)')\"
+    printf '%s\n' \"\$(extract_pane_id_from_line 'Tab 100%20 | w2:p3 (/repo)')\"
+    printf '%s\n' \"\$(extract_pane_id_from_line 'terminal_99 | terminal_2 (zsh) (/repo)')\"
+    printf '%s\n' \"\$(extract_pane_id_from_line 'Pane terminal_5 (zsh)')\"
+    printf '%s\n' \"\$(extract_pane_id_from_line 'w1:p2 (zsh)')\"
+    printf '%s\n' \"\$(extract_pane_id_from_line 'w2:p1 | No Label (/mock/home)')\"
+  "
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "w2:p3" ]
+  [ "${lines[1]}" = "w2:p3" ]
+  [ "${lines[2]}" = "terminal_2" ]
+  [ "${lines[3]}" = "terminal_5" ]
+  [ "${lines[4]}" = "w1:p2" ]
+  [ "${lines[5]}" = "w2:p1" ]
+}
+
+@test "M-13: {{pane:target}} preserves trailing newline when inline at EOL and strips standalone lines" {
+  local mock_bin
+  mock_bin=$(mktemp -d)
+  cat << 'EOF' > "$mock_bin/fzf"
+#!/usr/bin/env bash
+echo 'Tab 1 | %5 (zsh)'
+EOF
+  chmod +x "$mock_bin/fzf"
+
+  # 1. Inline at end-of-line must keep the newline separating lines
+  run bash -c "
+    export PATH='$mock_bin':\"\$PATH\"
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    mux_list_panes() { printf 'Tab 1 | %%5 (zsh)\n'; }
+    prompt=\$(printf 'Header {{pane:target}}\nSecond line')
+    resolve_placeholders \"\$prompt\" 'false' 2>/dev/null
+    printf 'TARGET=%s\n---BODY---\n%s\n' \"\${TARGET_PANES[0]}\" \"\$RESOLVED_PROMPT\"
+  "
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "TARGET=%5" ]
+  [ "${lines[1]}" = "---BODY---" ]
+  [ "${lines[2]}" = "Header " ]
+  [ "${lines[3]}" = "Second line" ]
+
+  # 2. Standalone and consecutive standalone lines are cleanly removed
+  run bash -c "
+    export PATH='$mock_bin':\"\$PATH\"
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    mux_list_panes() { printf 'Tab 1 | %%5 (zsh)\n'; }
+    prompt=\$(printf '{{pane:target}}\nLine 1\n{{pane:target}}\n{{pane:target}}\nLine 2')
+    resolve_placeholders \"\$prompt\" 'false' 2>/dev/null
+    printf '%s\n' \"\$RESOLVED_PROMPT\"
+  "
+  rm -rf "$mock_bin"
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = "Line 1" ]
+  [ "${lines[1]}" = "Line 2" ]
+  [ "${#lines[@]}" -eq 2 ]
+}
+
+@test "M-14: {{pane:target}} combined with {{panes:choose}} aborts with error" {
+  run bash -c "
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    resolve_placeholders 'Target: {{pane:target}} Choose: {{panes:choose}}' 'false'
+    echo 'SHOULD_NOT_REACH'
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Error: {{pane:target}} and {{panes:choose}} cannot be combined in the same template."* ]]
+  [[ "$output" != *"SHOULD_NOT_REACH"* ]]
+}
+
+@test "M-15: collect_worktree_diff reports non-git directory cleanly" {
+  local non_git_dir
+  non_git_dir=$(mktemp -d)
+  run bash -c "
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    collect_worktree_diff '$non_git_dir'
+  "
+  rm -rf "$non_git_dir"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"=== Worktree: $non_git_dir ==="* ]]
+  [[ "$output" == *"(not a git worktree)"* ]]
+}
+
+@test "M-16: git_worktree(s):diff preview command shows staged-only changes on unborn branch" {
+  local unborn_dir mock_bin
+  unborn_dir=$(mktemp -d)
+  mock_bin=$(mktemp -d)
+
+  git -C "$unborn_dir" init -q
+  printf 'hello unborn\n' > "$unborn_dir/staged_only.txt"
+  git -C "$unborn_dir" add staged_only.txt
+
+  # Mock fzf to execute its --preview command against the selected worktree path ({2})
+  cat << 'EOF' > "$mock_bin/fzf"
+#!/usr/bin/env bash
+preview_cmd=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --preview=*)
+      preview_cmd="${1#--preview=}"
+      shift
+      ;;
+    --preview)
+      preview_cmd="$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+IFS= read -r first_line || true
+wt_path="${first_line##*	}"
+eval "${preview_cmd//\{2\}/\"\$wt_path\"}" >&2
+printf '%s\n' "$first_line"
+EOF
+  chmod +x "$mock_bin/fzf"
+
+  run bash -c "
+    export PATH='$mock_bin':\"\$PATH\"
+    unset HERDR_PLUGIN_CONTEXT_JSON
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    cd '$unborn_dir' || exit 1
+    resolve_placeholders 'Single: {{git_worktree:diff}}' 'false'
+  "
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"staged_only.txt"* ]]
+
+  run bash -c "
+    export PATH='$mock_bin':\"\$PATH\"
+    unset HERDR_PLUGIN_CONTEXT_JSON
+    eval \"\$(sed '/^# Main selection and execution loop/,\$d' '$PROMPTER_SCRIPT')\"
+    cd '$unborn_dir' || exit 1
+    resolve_placeholders 'Multi: {{git_worktrees:diff}}' 'false'
+  "
+  rm -rf "$unborn_dir" "$mock_bin"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"staged_only.txt"* ]]
+}
+
+
+
 
 
 
