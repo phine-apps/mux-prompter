@@ -45,6 +45,7 @@ By pressing a simple shortcut, a dynamic `fzf` UI pops up, allowing you to pick 
 - 🤖 **Auto-Context Resolution**: Automatically gathers terminal logs, git diffs, branch names, file contents, and error tracebacks via `{{placeholders}}`.
 - 🎯 **Interactive Inputs**: Interactively prompt for missing variables, choose target panes, or pick files on-the-fly.
 - 📂 **Project-Local Templates & Agent Import**: Automatically discovers `.mux-prompter/` templates and imports existing AI agent definitions (`.claude/commands`, `.claude/skills`, `.cursor/rules`, `.github/prompts`, `.windsurf/workflows`, `.codex/prompts`) plus `{{project_context}}`.
+- 🤝 **Inter-Agent Handoff & Multi-Pane / Worktree Aggregation**: Hand off structured context (`{{handoff_context}}`) directly into another agent pane (`{{pane:target}}`), or aggregate logs/errors across multiple panes (`{{panes:logs}}`) and diffs/status across git worktrees (`{{git_worktrees:summary}}`, `{{git_worktrees:diff}}`).
 - 📜 **Prompt History**: Automatically saves sent prompts so you can re-use previous prompts easily with `Ctrl-R`.
 
 ---
@@ -186,6 +187,7 @@ You can use any of the following placeholders inside your prompt templates:
 | `{{git_status}}`      | Concise git status (`git status -s`)                  | ` M src/main.rs`        |
 | `{{git_branch}}`      | Current active git branch name                        | `main` or `feature-xyz` |
 | `{{git_conflicts}}`   | Extracts conflict blocks (`<<<<<<<`–`>>>>>>>`) with context | Conflicted hunks  |
+| `{{git_worktrees:summary}}` | Aggregates branch, `git status -sb`, and recent commits across all git worktrees | Multi-worktree status overview |
 | `{{project_context}}` | Collects project agent instructions (`AGENTS.md`, `CLAUDE.md`, `.claude/CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.github/copilot-instructions.md`) | Combined project rules |
 
 ### 🖥️ Terminal & Pane Context
@@ -198,6 +200,7 @@ You can use any of the following placeholders inside your prompt templates:
 | `{{pane_logs:errors}}` | Extracts error/warning lines from last 100 lines     | `Error: Connection refused`     |
 | `{{last_command}}`     | Automatically parses the last executed shell command | `npm test` or `cat > /dev/null` |
 | `{{error}}`            | Scans scrollback logs for recent errors/exceptions   | Stacktrace or panic log         |
+| `{{handoff_context}}`  | Packages current workspace, source pane ID, branch, status, recent commits, diff stats, and last 30 lines of originating pane logs | Structured handoff bundle |
 
 > **Note on TUI panes (`agy`, `claude`, `vim`, etc.)**: `{{pane_logs}}` reads the scrollback/screen of the *active* pane, so full-screen or fixed-header TUI apps will include their own UI chrome. When composing prompts inside an AI TUI pane, prefer `{{pane:choose}}` or `{{pane:choose:errors}}` to pull logs from another terminal pane.
 
@@ -208,11 +211,15 @@ You can use any of the following placeholders inside your prompt templates:
 | `{{pane:choose}}`     | Pick another pane (with live log preview) | `fzf` opens showing panes and live logs (current pane marked `[current]`). Imports cleaned logs of selected pane. |
 | `{{pane:choose:lines=N}}` | Pick another pane with custom line count | `fzf` opens with live preview and imports the last `N` cleaned lines.       |
 | `{{pane:choose:errors}}` | Pick another pane and extract errors | `fzf` opens with live preview and extracts error excerpts from the selected pane. |
+| `{{pane:target}}`     | Pick a destination pane for handoff  | `fzf` opens with live preview and redirects prompt injection to the chosen pane (while keeping source context from the originating pane). |
 | `{{panes:choose}}`    | Pick multiple panes for broadcasting | Multi-select `fzf` list (with live preview) to target multiple panes.       |
+| `{{panes:logs}}`      | Aggregate logs from multiple panes   | Multi-select `fzf` list (with live preview). Aggregates cleaned logs from selected panes into labeled sections (`{{panes:logs:lines=N}}` and `{{panes:logs:errors}}` also supported) without changing injection target. |
 | `{{file}}`            | Pick a file from repository          | `fzf` opens to select a file. Injects **full contents** of the file.        |
 | `{{file_path}}`       | Pick a file from repository          | `fzf` opens to select a file. Injects **relative path** of the file.        |
 | `{{file:lines=1-20}}` | Truncate specific lines from a file  | Injects lines 1 to 20 from selected file.                                   |
 | `{{git_worktree}}`    | Pick a git worktree in repository    | `fzf` opens with branch/status/log preview. Injects **directory path** of the selected worktree (e.g. `cd "{{git_worktree}}"`). |
+| `{{git_worktree:diff}}` | Pick a git worktree and import diff | `fzf` opens with worktree preview. Injects full diff and untracked files from the selected worktree. |
+| `{{git_worktrees:diff}}` | Aggregate diffs from multiple worktrees | Multi-select `fzf` list with worktree preview. Aggregates diffs and untracked files across selected worktrees. |
 | `{{git_commit}}`      | Pick a git commit from history       | `fzf` opens with `git show` preview. Injects **commit hash**.               |
 | `{{git_commit:diff}}` | Pick a git commit from history       | `fzf` opens with `git show` preview. Injects **full commit patch** (`git show`). |
 | `{{git_branch:choose}}` | Pick a local or remote git branch  | `fzf` opens with branch log preview. Injects **branch name**.               |
